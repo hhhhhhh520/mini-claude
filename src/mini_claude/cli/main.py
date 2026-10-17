@@ -146,15 +146,15 @@ def repl(ctx):
 @click.option(
     "--full",
     is_flag=True,
-    help="P1-6：走完整 LangGraph 主循环（多步工具/恢复），默认只做快捷两步问答。",
+    help="走完整 LangGraph 主循环（多步工具/错误恢复/子Agent，慢但能多轮）；默认只做快捷两步问答，多步任务请加 --full。",
 )
 @click.pass_context
 def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
     """Execute a single prompt and exit.
 
-    默认 ask 是快捷两步（问答+一批工具+汇总），便宜快速；
-    REPL 是完整主循环（THINK→PLAN→ACT→OBSERVE→CHECK，多轮/恢复）。
-    要单条命令走完整循环用 --full（慢、贵，但能多步）。
+    默认是快捷两步（问答+一批工具+汇总），便宜快速，读写单个文件够用；
+    多步任务（改代码、跨文件、需恢复）请加 --full 走完整主循环，
+    REPL 则是完整主循环的多轮交互版。
     """
     import json
     import traceback
@@ -166,6 +166,17 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
     debug = bool((ctx.obj or {}).get("debug"))
 
     load_environment()
+
+    from mini_claude.config.settings import settings as _ask_settings
+    import os as _os
+
+    # --workspace 对 ask 同样生效（此前只有 repl 应用，ask 静默写错目录）。
+    _ask_workspace = (ctx.obj or {}).get("workspace")
+    if _ask_workspace:
+        _ask_settings.workspace_root = _os.path.abspath(_ask_workspace)
+
+    if not output_json:
+        display.console.print(f"[dim]Workspace: {_ask_settings.workspace_root}[/]")
 
     def _error_payload(e: Exception) -> dict:
         # P1-7：错误原文保留给脚本，中文 hint 给人看（复用 health 分类器）。
@@ -260,7 +271,7 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                 display.agent_message(result_text)
             return result_text
         except Exception as e:
-            logger.error(f"ask --full failed: {e}", exc_info=True)
+            logger.error(f"ask --full failed: {e}", exc_info=debug)
             if debug:
                 traceback.print_exc()
             if output_json:
@@ -416,7 +427,8 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
             return result_text
         except Exception as e:
             # ISSUE-020：堆栈不再丢弃——记进日志；--debug 下再打到终端。
-            logger.error(f"ask failed: {e}", exc_info=True)
+            # 默认不带 exc_info：终端只留短错误+中文下一步，堆栈 --debug 才给。
+            logger.error(f"ask failed: {e}", exc_info=debug)
             if debug:
                 traceback.print_exc()
             if output_json:
