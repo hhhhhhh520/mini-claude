@@ -12,6 +12,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
+import os
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -96,8 +97,8 @@ class BaseEnvironmentSettings(BaseSettings):
     # Environment settings
     environment: str = Field(default="dev")
 
-    # Workspace
-    workspace_root: str = Field(default="D:/my project/mini-claude/workspace")
+    # Workspace（默认当前目录下 ./workspace；相对路径按进程启动目录解析为绝对路径）
+    workspace_root: str = Field(default="./workspace")
 
     # Project memory (P1-2): CLAUDE.md auto-loading
     claude_md_enabled: bool = Field(default=True)
@@ -121,6 +122,12 @@ class BaseEnvironmentSettings(BaseSettings):
         if v.lower() not in valid_envs:
             raise ValueError(f"environment must be one of {valid_envs}, got '{v}'")
         return v.lower()
+
+    @field_validator("workspace_root")
+    @classmethod
+    def normalize_workspace_root(cls, v: str) -> str:
+        """相对路径按进程启动目录解析为绝对路径，下游统一拿绝对路径。"""
+        return os.path.abspath(os.path.expanduser(v))
 
 
 # Expose common enums and types at module level
