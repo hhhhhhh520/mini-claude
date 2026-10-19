@@ -94,6 +94,7 @@
 
 - `ask --json` 只打最终 JSON 一行（中间输出全静默），失败打 `{"error": ...}` 再 exit 1
 - 任何退出路径（ask/repl/未来新入口）都要进 `finally` 清后台进程 + 关 checkpoint 连接
+- `main()` 经 `ctx.obj` 下发的 group 上下文（workspace/model/debug）必须在**每个子命令入口**应用——此前只在 `repl` 应用，`ask` 静默写错目录（ISSUE-031，2026-10-17 已修）；新增子命令时同一处别漏
 
 ### 依赖与 CI 约束
 

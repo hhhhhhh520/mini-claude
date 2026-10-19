@@ -1,8 +1,7 @@
 # Mini Claude Code 项目进度
 
 > 创建时间: 2026-04-13
-> 最后更新: 2026-10-02 (双条目：MCP OAuth http transport；任务完成能力实测与四洞修复——
-> ask 接入系统提示词+env 块、确认异常回流、轮数 25。测试收集 2304)
+> 最后更新: 2026-10-17（ask workspace 修复 + 默认工作区相对化 + 47 bot issue 清零，见当日节）
 
 ## 项目概述
 **项目地址**: D:\my project\mini-claude
@@ -63,6 +62,22 @@
 | 低 | reflect_node 异常吞没 | 非关键节点，但应至少记 ERROR 日志 |
 | 低 | 无测试覆盖模块 | ~15 个源模块无测试（`observe.py`、`web_fetch.py` 等核心路径优先） |
 | 低 | ~~同步 HTTP~~ | 已结（2026-09-28）：web 三件套全部异步化（httpx 共享 client + to_thread），见当日节 |
+
+## 2026-10-17 外部锐评应对：47 bot issue 清零 + ask 写错目录修复 + 默认工作区相对化
+
+**起因**：外部仓库锐评（7 仓库全 0 star、唯一 PR 自产自销、mini-claude 挂 47 开放 Issue），
+逐条 `gh` 验证属实后先灭 47 红灯，再修真机 dogfood 挖出的根因。
+
+| 项 | 内容 |
+|---|---|
+| 47 issue 清零 | `mini-claude#1~#47` 全是 `Test Suite` notify job 刷的 `Scheduled test run failed`（2026-07-24~10-03）；根因时钟竞态已于 2026-10-03 修、之后 13 连绿，全部批量关闭并留统一说明；`open_issues_count` 47→0 |
+| notify 去重（e0a0e93） | `test.yml` notify job 加守卫：有开着的 `ci-failure/automated` issue 则追加评论 run 链接，不新建——flaky 再红一天只留 1 单 |
+| ask 写错目录（b73d36c，ISSUE-031） | `--workspace` 经 `ctx.obj` 下发后只有 `repl()` 应用，`ask()` 从未读取，真机文件写到默认目录；补三行应用 + 启动打印实际 Workspace；附带非 `--debug` 不打堆栈、`--full` 说明前置 |
+| 默认工作区相对化（71cdd26） | `workspace_root` 默认 `D:/my project/...` 硬编码 → `"./workspace"` + abspath validator（`~` 展开）；新增 `tests/test_config/test_workspace_default.py` 4 用例 |
+| 仓库元数据 | `agenthub`/`mini-claude` 补英文描述 + 各 5 topics（搜索入口）；`mini-claude` 描述 typo（多的"的"）顺手修掉 |
+
+- **实测数字**：qwen3.8-flash 真 key 两单——修前写错目录复现，修后 `fix_verified.txt` 落到指定 `--workspace`；`test_workspace_default` 4/4，`test_validation` 76/76，ruff 双清；三单 CI 全绿
+- **剩余**：MCP E2E 仍缺 `integration` 标记（混进 unit job，flaky 温床）；`ask` 默认仍快捷两步；README 徽章/正文/实测三数对不上（2136/215/2325）；外部 PR 仍为 0
 
 ## 2026-10-03 定时 CI flaky 排查：OAuth 刷新测试去时钟竞态
 
