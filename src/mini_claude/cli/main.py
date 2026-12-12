@@ -121,13 +121,22 @@ def repl(ctx):
     from mini_claude.config.settings import settings
     import os
 
-    # Update workspace from context (use settings default if not specified)
-    workspace = ctx.obj.get("workspace")
+    # Update workspace & model from group context (use settings default if not specified)
+    workspace = (ctx.obj or {}).get("workspace")
     if workspace:
         settings.workspace_root = os.path.abspath(workspace)
 
-    # Show workspace info
-    display.console.print(f"[dim]Workspace: {settings.workspace_root}[/]")
+    selected_model = (ctx.obj or {}).get("model")
+    if selected_model:
+        from ..agent.nodes import _shared
+
+        settings.default_model = selected_model
+        _shared.rebuild_llm_provider(selected_model)
+
+    # Show workspace & model info
+    display.console.print(
+        f"[dim]Workspace: {settings.workspace_root} | Model: {settings.default_model}[/]"
+    )
 
     # Start REPL session
     session = REPLSession()
@@ -159,7 +168,7 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
     import json
     import traceback
     from ..llm.provider import convert_tools_to_litellm
-    from ..tools import get_all_tools
+    from ..tools import get_llm_tools
     from ..utils.logger import get_logger
 
     logger = get_logger(__name__)
@@ -170,10 +179,18 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
     from mini_claude.config.settings import settings as _ask_settings
     import os as _os
 
-    # --workspace 对 ask 同样生效（此前只有 repl 应用，ask 静默写错目录）。
+    # --workspace 与 --model 对 ask（含 --full）统一生效
     _ask_workspace = (ctx.obj or {}).get("workspace")
     if _ask_workspace:
         _ask_settings.workspace_root = _os.path.abspath(_ask_workspace)
+
+    effective_model = model or (ctx.obj or {}).get("model")
+    if effective_model:
+        _ask_settings.default_model = effective_model
+        if full:
+            from ..agent.nodes import _shared
+
+            _shared.rebuild_llm_provider(effective_model)
 
     if not output_json:
         display.console.print(f"[dim]Workspace: {_ask_settings.workspace_root}[/]")
@@ -229,6 +246,8 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
 
         if not output_json:
             display.user_message(prompt)
+            display._streamed = False
+            display._last_streamed_text = ""
             display.show_thinking()
 
         # MCP 自动连接（P2）：配置了 mcp.json 就连接，单命令模式也能用远端工具；
@@ -268,7 +287,14 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
             result_text = getattr(last, "content", "") if last is not None else ""
             result_text = result_text or ""
             if not output_json:
-                display.agent_message(result_text)
+                last_streamed = getattr(display, "_last_streamed_text", "")
+                already_streamed_final = (
+                    display._streamed
+                    and bool(last_streamed.strip())
+                    and last_streamed.strip() == result_text.strip()
+                )
+                if not already_streamed_final:
+                    display.agent_message(result_text)
             return result_text
         except Exception as e:
             logger.error(f"ask --full failed: {e}", exc_info=debug)
@@ -290,7 +316,7 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
             await _cleanup_background()
 
     async def run_single():
-        llm = _build_ask_llm(model)
+        llm = _build_ask_llm(effective_model)
 
         # SessionStart hook（P5 尾部事件）：ask 的一次执行即一个会话，
         # 与 REPL 同语义——非阻断，stdout/additionalContext 并入本次上下文
@@ -330,10 +356,12 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
 
         if not output_json:
             display.user_message(prompt)
+            display._streamed = False
+            display._last_streamed_text = ""
             display.show_thinking()
 
-        # Get tools
-        tools = get_all_tools()
+        # Get tools（默认暴露精炼核心编程工具集 + 已连接的 MCP 工具）
+        tools = get_llm_tools()
         litellm_tools = convert_tools_to_litellm(tools)
 
         # 系统提示 + CLAUDE.md + skills + <env> 环境块：与 REPL 图路径同源
@@ -423,7 +451,14 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
 
             if not output_json:
-                display.agent_message(result_text)
+                last_streamed = getattr(display, "_last_streamed_text", "")
+                already_streamed_final = (
+                    display._streamed
+                    and bool(last_streamed.strip())
+                    and last_streamed.strip() == result_text.strip()
+                )
+                if not already_streamed_final:
+                    display.agent_message(result_text)
             return result_text
         except Exception as e:
             # ISSUE-020：堆栈不再丢弃——记进日志；--debug 下再打到终端。

@@ -252,13 +252,23 @@ class TestEditFileTool:
 
     @pytest.mark.asyncio
     async def test_edit_multiple_occurrences(self, temp_dir, mock_workspace):
-        """测试多次出现替换"""
+        """测试多次出现替换：默认拒绝歧义防误改，replace_all=True 时替换全部"""
         write_tool = WriteFileTool()
         edit_tool = EditFileTool()
+        read_tool = ReadFileTool()
         filepath = os.path.join(temp_dir, "multi.txt")
         await write_tool.execute(path=filepath, content="test test test")
-        result = await edit_tool.execute(path=filepath, old_text="test", new_text="demo")
+
+        # 默认 replace_all=False 应拒绝多处歧义
+        err = await edit_tool.execute(path=filepath, old_text="test", new_text="demo")
+        assert err.startswith("Error:") and "3 occurrences" in err
+
+        # 显式 replace_all=True 时替换全部
+        result = await edit_tool.execute(
+            path=filepath, old_text="test", new_text="demo", replace_all=True
+        )
         assert "Successfully edited" in result
+        assert await read_tool.execute(path=filepath) == "demo demo demo"
 
     @pytest.mark.asyncio
     async def test_edit_not_found(self, temp_dir, mock_workspace):
@@ -301,9 +311,9 @@ class TestEditFileTool:
         write_tool = WriteFileTool()
         edit_tool = EditFileTool()
         filepath = os.path.join(temp_dir, "long.txt")
-        content = "测试内容" * 100
+        content = "前缀" * 100 + "唯一目标锚点" + "后缀" * 100
         await write_tool.execute(path=filepath, content=content)
-        result = await edit_tool.execute(path=filepath, old_text="测试内容", new_text="新内容")
+        result = await edit_tool.execute(path=filepath, old_text="唯一目标锚点", new_text="新内容")
         assert "Successfully edited" in result
 
     @pytest.mark.asyncio

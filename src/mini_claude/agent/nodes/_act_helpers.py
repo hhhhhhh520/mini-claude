@@ -398,7 +398,9 @@ async def execute_single_tool(
                 )
             )
             return new_messages, None
-        if tool_name == "write_file" and not tool_args.get("content"):
+        if tool_name == "write_file" and (
+            "content" not in tool_args or tool_args.get("content") is None
+        ):
             error_msg = "Error: Tool write_file requires 'content' argument"
             logger.debug(error_msg)
             new_messages.append(

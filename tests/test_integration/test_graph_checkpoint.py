@@ -67,7 +67,7 @@ def fake_provider(monkeypatch):
     """
     from mini_claude.agent.nodes import _shared
 
-    provider = _shared.llm_provider
+    provider = _shared.get_llm_provider()
 
     msg = SimpleNamespace(content="已完成，无需再调用工具。", tool_calls=None)
     response = SimpleNamespace(

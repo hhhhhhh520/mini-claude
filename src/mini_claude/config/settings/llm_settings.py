@@ -49,10 +49,10 @@ class LLMSettings(BaseSettings):
 
     # Agent settings
     max_sub_agents: int = Field(default=3)
-    max_iterations: int = Field(default=10)
+    max_iterations: int = Field(default=25)
 
     # Sub-agent settings
-    max_subagent_iterations: int = Field(default=5)
+    max_subagent_iterations: int = Field(default=8)
     subagent_allowed_tools: List[str] = Field(
         default=[
             "read_file",
@@ -93,6 +93,9 @@ class LLMSettings(BaseSettings):
 
     # LLM output settings
     llm_max_tokens: int = Field(default=16384)  # Max output tokens for LLM calls
+    # 默认仅对主 Agent 暴露 15 个高信噪比核心编程工具（+ MCP 动态工具）；
+    # 设 EXPOSE_ALL_TOOLS=true 可暴露全部 28 个已注册工具（含 weather / 旧版并行等）
+    expose_all_tools: bool = Field(default=False)
 
     @field_validator("max_iterations")
     @classmethod

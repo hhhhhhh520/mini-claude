@@ -76,20 +76,23 @@ class TestErrorRecovery:
 
     @pytest.mark.asyncio
     async def test_observe_detects_error(self, temp_workspace):
-        """测试 observe_node 检测错误"""
+        """测试 observe_node 对普通工具错误保持 CONTINUE（回流 LLM 自纠），系统级 ERROR 才保留 ERROR"""
         from langchain_core.messages import HumanMessage
 
+        # 1. 普通工具返回 Error：回流给 LLM 自纠，不触发全局熔断
         state = create_initial_state("测试任务")
         state["messages"] = [
             HumanMessage(content="Tool write_file result: Error: 权限不足", name="write_file"),
         ]
-
-        # 执行 observe_node
         result = await observe_node(state)
+        assert result["stop_reason"] == StopReason.CONTINUE
 
-        # 验证检测到错误
-        assert result["stop_reason"] == StopReason.ERROR
-        assert len(result.get("errors", [])) > 0
+        # 2. act_node 显式上报的系统/LLM 级 ERROR：原样保留以进入 handle_error
+        sys_err_state = create_initial_state("测试任务")
+        sys_err_state["stop_reason"] = StopReason.ERROR
+        sys_err_state["errors"] = ["Act error: RuntimeError"]
+        sys_result = await observe_node(sys_err_state)
+        assert sys_result == {}
 
 
 class TestSafetyErrorHandling:
@@ -373,14 +376,15 @@ class TestNetworkErrorRecovery:
         # 模拟连接错误：patch 到 act 实际取实例的单例方法上。
         # chat 与 chat_stream_with_tools 必须同时封死（流式开关决定走哪条），
         # 漏一个就漏到真实 API。
+        provider = _shared.get_llm_provider()
         with (
             patch.object(
-                _shared.llm_provider,
+                provider,
                 "chat",
                 AsyncMock(side_effect=ConnectionError("Network error")),
             ),
             patch.object(
-                _shared.llm_provider,
+                provider,
                 "chat_stream_with_tools",
                 AsyncMock(side_effect=ConnectionError("Network error")),
             ),
@@ -404,14 +408,15 @@ class TestNetworkErrorRecovery:
 
         state = create_initial_state("Test task")
 
+        provider = _shared.get_llm_provider()
         with (
             patch.object(
-                _shared.llm_provider,
+                provider,
                 "chat",
                 AsyncMock(side_effect=asyncio.TimeoutError("LLM request timed out")),
             ),
             patch.object(
-                _shared.llm_provider,
+                provider,
                 "chat_stream_with_tools",
                 AsyncMock(side_effect=asyncio.TimeoutError("LLM request timed out")),
             ),
@@ -428,25 +433,19 @@ class TestFileSystemErrorRecovery:
 
     @pytest.mark.asyncio
     async def test_file_not_found_recovery(self):
-        """测试文件不存在时的恢复"""
+        """测试文件不存在时工具错误自然回流给 LLM 继续恢复（不强行熔断）"""
         state = create_initial_state("Read file /nonexistent/file.txt")
-
-        # 执行 observe 检测错误
         state["messages"].append(
             HumanMessage(content="Tool read_file result: Error: File not found", name="read_file")
         )
 
         result = await observe_node(state)
-
-        # 应该检测到错误
-        assert result["stop_reason"] == StopReason.ERROR
+        assert result["stop_reason"] == StopReason.CONTINUE
 
     @pytest.mark.asyncio
     async def test_permission_denied_recovery(self):
-        """测试权限不足时的恢复"""
+        """测试权限不足时工具错误自然回流给 LLM 继续恢复（不强行熔断）"""
         state = create_initial_state("Write system file")
-
-        # 模拟权限错误
         state["messages"].append(
             HumanMessage(
                 content="Tool write_file result: Error: Permission denied", name="write_file"
@@ -454,9 +453,7 @@ class TestFileSystemErrorRecovery:
         )
 
         result = await observe_node(state)
-
-        # 应该检测到错误
-        assert result["stop_reason"] == StopReason.ERROR
+        assert result["stop_reason"] == StopReason.CONTINUE
 
     @pytest.mark.asyncio
     async def test_disk_full_recovery(self):
@@ -478,21 +475,16 @@ class TestInputValidationErrorRecovery:
 
     @pytest.mark.asyncio
     async def test_missing_required_parameter_recovery(self):
-        """测试缺少必需参数时的恢复"""
+        """测试缺少必需参数时工具错误自然回流给 LLM 补参重试"""
         state = create_initial_state("Write file")
-
-        # 模拟缺少 path 参数的错误
         state["messages"].append(
             HumanMessage(
                 content="Error: Tool write_file requires 'path' argument", name="write_file"
             )
         )
 
-        # observe 应该检测到错误
         result = await observe_node(state)
-
-        # 应该检测到错误
-        assert result["stop_reason"] == StopReason.ERROR
+        assert result["stop_reason"] == StopReason.CONTINUE
 
     @pytest.mark.asyncio
     async def test_invalid_parameter_value_recovery(self):
@@ -622,30 +614,35 @@ class TestObserveTrustBoundary:
 
     @pytest.mark.asyncio
     async def test_real_tool_error_still_detected(self):
-        """真实工具错误（包裹后 result 以 Error 开头）仍要能触发 ERROR——回归保护."""
-        state = create_initial_state("读文件")
-        state["messages"].append(
-            HumanMessage(
-                content="Tool read_file result: Error: File not found",
-                name="read_file",
-            )
+        """真实工具错误仍能被结构化判错器识别，且主循环自然 CONTINUE 回流模型自纠."""
+        from mini_claude.agent.nodes.observe import _is_tool_error_message
+
+        msg = HumanMessage(
+            content="Tool read_file result: Error: File not found",
+            name="read_file",
         )
+        assert _is_tool_error_message(msg) is True
+
+        state = create_initial_state("读文件")
+        state["messages"].append(msg)
         result = await observe_node(state)
-        assert result.get("stop_reason") == StopReason.ERROR
-        assert result.get("errors")
+        assert result.get("stop_reason") == StopReason.CONTINUE
 
     @pytest.mark.asyncio
     async def test_execution_exception_still_detected(self):
-        """执行层捕获的异常（固定中文前缀）仍要能触发 ERROR."""
-        state = create_initial_state("写文件")
-        state["messages"].append(
-            HumanMessage(
-                content="Tool write_file 文件系统错误: [Errno 13] Permission denied",
-                name="write_file",
-            )
+        """执行层捕获的异常（固定中文前缀）仍能被结构化判错器识别，且不误触发全局熔断."""
+        from mini_claude.agent.nodes.observe import _is_tool_error_message
+
+        msg = HumanMessage(
+            content="Tool write_file 文件系统错误: [Errno 13] Permission denied",
+            name="write_file",
         )
+        assert _is_tool_error_message(msg) is True
+
+        state = create_initial_state("写文件")
+        state["messages"].append(msg)
         result = await observe_node(state)
-        assert result.get("stop_reason") == StopReason.ERROR
+        assert result.get("stop_reason") == StopReason.CONTINUE
 
     @pytest.mark.asyncio
     async def test_error_text_is_data_not_instruction(self):

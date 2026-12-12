@@ -138,6 +138,31 @@ class CommandConfig(TypedDict):
 
 # Whitelist of allowed commands with their configurations
 ALLOWED_COMMANDS: Dict[str, CommandConfig] = {
+    # Windows common read-only / lookup commands (matching <env> prompt guidance)
+    "dir": {
+        "allowed_flags": ["/b", "/s", "/a", "/o", "/w", "/p"],
+        "allowed_args": -1,
+        "risk_level": "low",
+        "description": "List directory contents (Windows cmd)",
+    },
+    "findstr": {
+        "allowed_flags": ["/s", "/i", "/n", "/m", "/r", "/l", "/c", "/v"],
+        "allowed_args": -1,
+        "risk_level": "low",
+        "description": "Search text in files (Windows cmd)",
+    },
+    "type": {
+        "allowed_flags": [],
+        "allowed_args": 1,
+        "risk_level": "low",
+        "description": "Display file contents (Windows cmd)",
+    },
+    "where": {
+        "allowed_flags": ["/r", "/q", "/f", "/t"],
+        "allowed_args": -1,
+        "risk_level": "low",
+        "description": "Locate executable (Windows cmd)",
+    },
     # Low-risk file operations
     "ls": {
         "allowed_flags": ["-l", "-a", "-la", "-lh", "-R", "-S", "-t"],
@@ -350,6 +375,115 @@ ALLOWED_COMMANDS: Dict[str, CommandConfig] = {
         "risk_level": "medium",
         "description": "Execute npm package binaries",
     },
+    # Test / lint / build development tools
+    "pytest": {
+        "allowed_flags": [
+            "-q",
+            "-v",
+            "-vv",
+            "-s",
+            "-x",
+            "-k",
+            "-m",
+            "--tb",
+            "--maxfail",
+            "--collect-only",
+            "--lf",
+            "--ff",
+            "--no-header",
+            "-r",
+            "--cov",
+            "--cov-report",
+            "--basetemp",
+            "--version",
+        ],
+        "flag_args": {"-k": 1, "-m": 1, "--tb": 1, "--maxfail": 1, "-r": 1, "--basetemp": 1},
+        "allowed_args": -1,
+        "risk_level": "medium",
+        "description": "Run Python pytest test suite",
+    },
+    "ruff": {
+        "allowed_flags": [
+            "check",
+            "format",
+            "--check",
+            "--diff",
+            "--fix",
+            "--select",
+            "--ignore",
+            "--quiet",
+            "-q",
+            "--statistics",
+            "--version",
+        ],
+        "flag_args": {"--select": 1, "--ignore": 1},
+        "allowed_args": -1,
+        "risk_level": "medium",
+        "description": "Python linter and formatter",
+    },
+    "mypy": {
+        "allowed_flags": ["--strict", "--ignore-missing-imports", "--version", "-p", "-m"],
+        "flag_args": {"-p": 1, "-m": 1},
+        "allowed_args": -1,
+        "risk_level": "low",
+        "description": "Python static type checker",
+    },
+    "black": {
+        "allowed_flags": ["--check", "--diff", "--line-length", "-q", "--version"],
+        "flag_args": {"--line-length": 1},
+        "allowed_args": -1,
+        "risk_level": "medium",
+        "description": "Python code formatter",
+    },
+    "flake8": {
+        "allowed_flags": ["--max-line-length", "--statistics", "--count", "--version"],
+        "flag_args": {"--max-line-length": 1},
+        "allowed_args": -1,
+        "risk_level": "low",
+        "description": "Python style linter",
+    },
+    "rg": {
+        "allowed_flags": [
+            "-i",
+            "-n",
+            "-l",
+            "-c",
+            "-w",
+            "-v",
+            "-F",
+            "-g",
+            "-t",
+            "-A",
+            "-B",
+            "-C",
+            "--files",
+            "--hidden",
+            "--version",
+        ],
+        "flag_args": {"-g": 1, "-t": 1, "-A": 1, "-B": 1, "-C": 1},
+        "allowed_args": -1,
+        "risk_level": "low",
+        "description": "Ripgrep fast code search",
+    },
+    "uv": {
+        "allowed_flags": ["--version", "-V", "pip", "run", "sync", "venv", "tree"],
+        "allowed_args": -1,
+        "risk_level": "medium",
+        "description": "Python package & project tool",
+    },
+    "go": {
+        "allowed_flags": ["test", "build", "vet", "fmt", "version", "env", "list", "-v", "-run"],
+        "flag_args": {"-run": 1},
+        "allowed_args": -1,
+        "risk_level": "medium",
+        "description": "Go toolchain",
+    },
+    "cargo": {
+        "allowed_flags": ["test", "build", "check", "clippy", "fmt", "--version", "-V", "-q", "-v"],
+        "allowed_args": -1,
+        "risk_level": "medium",
+        "description": "Rust Cargo toolchain",
+    },
     # Version control
     "git": {
         "allowed_flags": [
@@ -372,15 +506,36 @@ ALLOWED_COMMANDS: Dict[str, CommandConfig] = {
             "switch",
             "show",
             "tag",
+            "rev-parse",
+            "ls-files",
+            "grep",
+            "blame",
+            "describe",
+            "remote",
             "-m",
             "-a",
             "-d",
+            "-n",
+            "-C",
+            "-s",
+            "-b",
+            "-v",
+            "--short",
+            "--stat",
+            "--name-only",
+            "--name-status",
+            "--no-pager",
+            "--cached",
+            "--porcelain",
+            "--abbrev-ref",
             "--oneline",
             "--graph",
             "--all",
             "-p",
             "--staged",
+            "--version",
         ],
+        "flag_args": {"-n": 1, "-C": 1, "-m": 1},
         "allowed_args": -1,
         "risk_level": "medium",
         "description": "Git version control",
@@ -639,6 +794,15 @@ def validate_command_whitelist(command: str) -> Tuple[bool, str]:
 
     while i < len(args):
         arg = args[i]
+        # python/python3 的 `-m <module> ...` 或 `<script.py> ...` 之后的参数归属
+        # 被调用模块/脚本（如 `python -m pytest -q`），不再按 python 自身 flag 误拦；
+        # 但仍计入位置参数供后续模块黑名单与工作区路径校验使用。
+        if cmd_name in ("python", "python3") and arg == "-m":
+            if "-m" not in config["allowed_flags"]:
+                return False, f"Flag not allowed for {cmd_name}: -m"
+            positional_args.extend(args[i + 1 :])
+            break
+
         if arg.startswith("-"):
             # It's a flag
             flag = arg.split("=")[0]  # Handle --flag=value
@@ -665,6 +829,10 @@ def validate_command_whitelist(command: str) -> Tuple[bool, str]:
                     i += num_flag_args
         else:
             positional_args.append(arg)
+            if cmd_name in ("python", "python3") and arg.endswith(".py"):
+                # 脚本之后的 flags 属于脚本自身参数
+                positional_args.extend(args[i + 1 :])
+                break
         i += 1
 
     # Step 7: Check argument count
@@ -695,11 +863,19 @@ def validate_command_whitelist(command: str) -> Tuple[bool, str]:
     # bash 工具无交互确认通道，validate_path 用 require_confirmation=False
     # 拿 (False, reason)，与 CONFIRMATION_REQUIRED_PATTERNS 语义对齐。
     if cmd_name in ("python", "python3"):
+        from ..tools.bash import get_session_cwd
+
+        base_dir = get_session_cwd() or settings.workspace_root or os.getcwd()
         for arg in positional_args:
             if arg.endswith(".py") and (
                 "/" in arg or "\\" in arg or arg.startswith("~") or os.path.isabs(arg)
             ):
-                path_ok, path_reason = validate_path(arg, require_confirmation=False)
+                check_target = (
+                    arg
+                    if (os.path.isabs(arg) or arg.startswith("~"))
+                    else os.path.join(base_dir, arg)
+                )
+                path_ok, path_reason = validate_path(check_target, require_confirmation=False)
                 if not path_ok:
                     return False, f"Python script outside workspace: {path_reason}"
 
@@ -895,6 +1071,224 @@ def validate_command(command: str) -> Tuple[bool, str]:
 
     # Return the whitelist validation result
     return is_safe, reason
+
+
+def _split_shell_segments(command: str) -> Optional[List[str]]:
+    """按引号感知拆分简单组合命令（&&, ||, |, ;）。
+
+    若包含输出/输入重定向、子 shell 括号、转义符 ^ 或未闭合引号，返回 None。
+    """
+    segments: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double:
+            if ch in (">", "<", "^", "(", ")"):
+                return None
+            if ch == "&":
+                if i + 1 < n and command[i + 1] == "&":
+                    seg = "".join(buf).strip()
+                    if not seg:
+                        return None
+                    segments.append(seg)
+                    buf = []
+                    i += 2
+                    continue
+                # 裸 &（后台/cmd分隔）不视为安全组合
+                return None
+            if ch == "|":
+                seg = "".join(buf).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                buf = []
+                if i + 1 < n and command[i + 1] == "|":
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if ch == ";":
+                seg = "".join(buf).strip()
+                if not seg:
+                    return None
+                segments.append(seg)
+                buf = []
+                i += 1
+                continue
+            buf.append(ch)
+        else:
+            buf.append(ch)
+        i += 1
+
+    if in_single or in_double:
+        return None
+    tail = "".join(buf).strip()
+    if not tail:
+        return None
+    segments.append(tail)
+    return segments
+
+
+def _check_segment_hard_blocks(segment: str) -> Optional[str]:
+    """检查单个命令段是否命中不可放行的硬禁令（即使 bypass 模式也禁止）。"""
+    try:
+        parts = shlex.split(segment)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+
+    cmd_name = os.path.basename(parts[0]).lower()
+    args = parts[1:]
+
+    if cmd_name in ("python", "python3"):
+        if "-c" in args:
+            return f"Flag not allowed for {cmd_name}: -c"
+        if "-m" in args:
+            module_idx = args.index("-m") + 1
+            if module_idx < len(args):
+                module_full = args[module_idx]
+                segs = module_full.split(".")
+                for depth in range(len(segs), 0, -1):
+                    if ".".join(segs[:depth]) in BLOCKED_PYTHON_MODULES:
+                        return f"Blocked dangerous Python module: {module_full}"
+        for arg in args:
+            if arg.startswith("-"):
+                continue
+            if arg.endswith(".py") and (
+                "/" in arg or "\\" in arg or arg.startswith("~") or os.path.isabs(arg)
+            ):
+                from ..tools.bash import get_session_cwd
+
+                base_dir = get_session_cwd() or settings.workspace_root or os.getcwd()
+                check_target = (
+                    arg
+                    if (os.path.isabs(arg) or arg.startswith("~"))
+                    else os.path.join(base_dir, arg)
+                )
+                ok, path_reason = validate_path(check_target, require_confirmation=False)
+                if not ok:
+                    return f"Python script outside workspace: {path_reason}"
+            break
+
+    if cmd_name == "node":
+        for flag in ("-e", "--eval", "-p", "--print"):
+            if flag in args:
+                return f"Flag not allowed for node: {flag}"
+
+    if cmd_name == "find":
+        for flag in ("-exec", "-execdir", "-ok", "-okdir"):
+            if flag in args:
+                return f"Flag not allowed for find: {flag}"
+
+    if cmd_name == "rm":
+        for arg in args:
+            if not arg.startswith("-"):
+                ok, reason = _validate_rm_path(arg)
+                if not ok:
+                    return reason
+
+    return None
+
+
+def classify_command_safety(command: str) -> Tuple[str, str]:
+    """将命令分级为安全直通 / 需用户确认 / 硬禁止，供工具层与权限体系协同裁决。
+
+    Returns:
+        Tuple of (level, reason):
+        - "safe": 命中安全白名单（或由安全子命令组成的 && / || / | 管道），可直接执行
+        - "confirm": 非高危但不在直通白名单（含 CONFIRMATION_REQUIRED_PATTERNS、
+          未知命令、重定向等），经 PermissionManager 走 ask 确认（或 allow/bypass 放行）
+        - "blocked": 命中硬安全红线（高危破坏、敏感凭据路径、命令替换/混淆注入、
+          python -c / node -e / find -exec / 禁用模块 / 区外脚本 / rm 禁区），
+          任何权限模式均硬拒
+    """
+    if not command or not command.strip():
+        return "safe", "OK (empty command)"
+
+    normalized = _normalize_command(command)
+
+    # 1. 硬禁止：高危破坏模式
+    for pattern in DANGEROUS_PATTERNS:
+        if re.search(pattern, normalized, re.IGNORECASE):
+            return "blocked", f"Dangerous command pattern detected: {pattern}"
+
+    # 2. 硬禁止：敏感凭据路径（.env / .ssh / *.pem / credentials 等）
+    for pattern in SENSITIVE_PATH_PATTERNS:
+        if re.search(pattern, normalized, re.IGNORECASE):
+            return (
+                "blocked",
+                "命令涉及敏感路径（.env / .ssh / mcp-auth / id_rsa / *.pem / "
+                "credentials 类），已拒绝：密钥与凭据文件禁止经命令通道访问。"
+                "如需读写请使用文件工具（走路径确认通道）。",
+            )
+
+    # 3. 硬禁止：多行、命令替换与转义混淆
+    if "\n" in normalized or "\r" in normalized:
+        return "blocked", "Newline character detected - potential command injection"
+    if "`" in normalized:
+        return "blocked", "Backtick detected - potential command substitution"
+    hard_injection_patterns = (
+        r"\$\([^)]*\)",
+        r"\\x[0-9a-fA-F]{2}",
+        r"\\u[0-9a-fA-F]{4}",
+        r"\\[0-7]{3}",
+        r"%[0-9a-fA-F]{2}",
+    )
+    for pattern in hard_injection_patterns:
+        match = re.search(pattern, normalized)
+        if match:
+            return "blocked", f"Shell injection pattern detected: {match.group()}"
+
+    # 4. 逐段检查硬禁令（python -c / node -e / find -exec / 禁用模块 / 区外脚本 / rm 禁区）
+    segments = _split_shell_segments(normalized)
+    if segments:
+        for seg in segments:
+            hard_err = _check_segment_hard_blocks(seg)
+            if hard_err:
+                return "blocked", hard_err
+    else:
+        hard_err = _check_segment_hard_blocks(normalized)
+        if hard_err:
+            return "blocked", hard_err
+
+    # 5. 显式需确认模式（如 pip install / git push / git reset --hard）
+    for pattern in CONFIRMATION_REQUIRED_PATTERNS:
+        if re.search(pattern, normalized, re.IGNORECASE):
+            return "confirm", f"Command requires user confirmation: {pattern}"
+
+    # 6. 单条命令直接命中白名单 → safe
+    is_safe, reason = validate_command_v2(normalized)
+    if is_safe:
+        return "safe", reason
+
+    # 7. 安全组合命令（&& / || / | / ;）：若每一段都各自通过白名单且不含危险重定向 → safe
+    if segments and len(segments) > 1:
+        all_ok = True
+        first_err = reason
+        for seg in segments:
+            seg_ok, seg_reason = validate_command_v2(seg)
+            if not seg_ok:
+                all_ok = False
+                first_err = seg_reason
+                break
+        if all_ok:
+            return "safe", "OK (validated compound command)"
+        return "confirm", first_err
+
+    # 8. 其余非常规命令 / 重定向 / 未收录参数 → 交由权限系统确认
+    return "confirm", reason
 
 
 def is_path_approved(path: str) -> bool:

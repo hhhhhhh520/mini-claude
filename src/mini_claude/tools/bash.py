@@ -3,11 +3,12 @@
 import asyncio
 import os
 import tempfile
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
 
 from .base import BaseTool, register_tool
 from ..utils.logger import get_logger
-from ..utils.safety import validate_command
+from ..utils.safety import classify_command_safety
 
 logger = get_logger("mini_claude.tools.bash")
 
@@ -118,31 +119,61 @@ def _cd_prefix() -> str:
     return f'cd "{_session_cwd}" && '
 
 
-def _wrap_cwd_capture(command: str) -> str:
-    """命令后追加取 cwd 的收尾命令。
+def _resolve_initial_cwd() -> Optional[str]:
+    """会话尚无显式 cd 记录时，默认在 settings.workspace_root 起跑，与文件工具和 <env> 对齐。"""
+    if _session_cwd:
+        return None
+    from ..config.settings import settings
 
-    平台分治（两个 shell 展开时机的坑都实测踩过）：
-    - Windows：不能用 `%CD%`——它在**整行解析时**展开，拿到的是 cd 之前的
-      老目录；也不能用换行——cmd /c 遇到内嵌换行只执行第一行。改为把
-      `cd`（无参，**执行时**打印当前目录）重定向到临时文件。
-    - POSIX：`$PWD` 在该段命令执行时展开，`;` 串联即可。
+    ws = getattr(settings, "workspace_root", None)
+    if ws and os.path.isdir(ws):
+        return ws
+    return None
+
+
+def _wrap_cwd_capture(command: str, token: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    """命令后追加取 cwd 与保留真实退出码的收尾命令。
+
+    平台分治（踩过的坑）：
+    - Windows：
+      1) 不能用 `%CD%` 或 `%ERRORLEVEL%`——它们在整行解析期展开；
+      2) 仅追加 `& cd>"..."` 会把原命令退出码覆盖成 0（哪怕命令报错/不存在）；
+      改为 `call echo ^%ERRORLEVEL^%>"<rc>" & cd>"<cwd>"` 在执行期捕获真实退出码和 cwd，
+      并按每次调用独立 token 命名临时文件，避免并发命令互踩。
+    - POSIX：先保存 `_mc_rc=$?`，打印哨兵 cwd，再 `exit $_mc_rc` 精确保留退出码。
     """
     if os.name == "nt":
-        cwd_file = os.path.join(tempfile.gettempdir(), f"mini_claude_cwd_{os.getpid()}.tmp")
-        return f'{command} & cd>"{cwd_file}"'
-    return f"{command}; echo {_CWD_SENTINEL}$PWD"
+        tag = token or f"{os.getpid()}_{uuid.uuid4().hex[:10]}"
+        base = os.path.join(tempfile.gettempdir(), f"mini_claude_cwd_{tag}")
+        cwd_file = f"{base}.cwd"
+        rc_file = f"{base}.rc"
+        return f'{command} & call echo ^%ERRORLEVEL^%>"{rc_file}" & cd>"{cwd_file}"', base
+    return f"{command}; _mc_rc=$?; echo {_CWD_SENTINEL}$PWD; exit $_mc_rc", None
 
 
-def _read_cwd_file() -> Optional[str]:
-    """读取并删除 Windows 侧的 cwd 临时文件（尽力而为）。"""
-    cwd_file = os.path.join(tempfile.gettempdir(), f"mini_claude_cwd_{os.getpid()}.tmp")
+def _read_cwd_and_rc_files(base: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
+    """读取并删除 Windows 侧的 cwd 与退出码临时文件（尽力而为）。"""
+    if not base:
+        return None, None
+    cwd_file = f"{base}.cwd"
+    rc_file = f"{base}.rc"
+    cwd_val: Optional[str] = None
+    rc_val: Optional[int] = None
     try:
         with open(cwd_file, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read().strip()
+            cwd_val = f.read().strip() or None
         os.remove(cwd_file)
-        return content or None
     except OSError:
-        return None
+        pass
+    try:
+        with open(rc_file, "r", encoding="utf-8", errors="replace") as f:
+            raw_rc = f.read().strip()
+        os.remove(rc_file)
+        if raw_rc:
+            rc_val = int(raw_rc)
+    except (OSError, ValueError):
+        pass
+    return cwd_val, rc_val
 
 
 def _extract_cwd(output: str) -> Optional[str]:
@@ -175,9 +206,8 @@ class RunCommandTool(BaseTool):
         return (
             "[LAST RESORT] Execute a shell command. Only use when no other tool is "
             "suitable. Prefer read_file, write_file, edit_file, list_dir, "
-            "search_files for file operations. The working directory persists "
-            "across calls: `cd` in one command carries into the next (env vars "
-            "do not persist)."
+            "search_files for file operations. The working directory and explicit "
+            "export/set environment variables persist across calls."
         )
 
     @property
@@ -218,23 +248,30 @@ class RunCommandTool(BaseTool):
         ]
 
     async def execute(self, command: str, timeout: int = 30) -> str:
-        # Validate command
-        is_safe, reason = validate_command(command)
-        if not is_safe:
+        # 分级安全校验：blocked 硬拒；safe 直通；confirm 仅在权限系统已显式放行时执行
+        level, reason = classify_command_safety(command)
+        if level == "blocked":
             return f"Error: {reason}"
+        if level == "confirm":
+            from ..permissions.manager import get_permission_manager
+
+            if not get_permission_manager().is_command_approved(self.name, command):
+                return f"Error: {reason}"
 
         # 收敛批次③D：会话 cwd 前缀 + 结束后取最终工作目录
         # 收敛批次④A：显式 export/set 记进会话 env，经子进程 env 注入——
         # 不能用 set 前缀：cmd 的 %VAR% 在整行解析期展开，同行 set 完拿不到
         _session_env.update(_parse_env_assignments(command))
+        initial_cwd = _resolve_initial_cwd()
         command = _cd_prefix() + command
-        command = _wrap_cwd_capture(command)
+        command, capture_base = _wrap_cwd_capture(command)
 
         try:
             process = await asyncio.create_subprocess_shell(
                 command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=initial_cwd,
                 env={**os.environ, **_session_env},
             )
 
@@ -242,6 +279,7 @@ class RunCommandTool(BaseTool):
                 stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
             except asyncio.TimeoutError:
                 process.kill()
+                _read_cwd_and_rc_files(capture_base)
                 return f"Error: Command timed out after {timeout} seconds"
 
             output = []
@@ -251,17 +289,19 @@ class RunCommandTool(BaseTool):
                 output.append(f"STDERR:\n{stderr.decode('utf-8', errors='replace')}")
 
             result = "\n".join(output) or "(no output)"
+            exit_code = process.returncode
             if os.name == "nt":
-                # Windows：cwd 经临时文件回传（%CD% 的解析期展开坑见
-                # _wrap_cwd_capture docstring）；输出本身无哨兵行，无需剔除
-                new_cwd = _read_cwd_file()
+                # Windows：cwd 与真实退出码经临时文件回传，避免末尾 cd 覆盖原命令退出码
+                new_cwd, captured_rc = _read_cwd_and_rc_files(capture_base)
                 if new_cwd:
                     set_session_cwd(new_cwd)
+                if captured_rc is not None:
+                    exit_code = captured_rc
             else:
                 stripped = _extract_cwd(result)
                 if stripped is not None:
                     result = stripped
-            return f"Exit code: {process.returncode}\n{result}"
+            return f"Exit code: {exit_code}\n{result}"
 
         except Exception as e:
             return f"Error executing command: {type(e).__name__}"
@@ -292,15 +332,21 @@ class RunBackgroundTool(BaseTool):
         }
 
     async def execute(self, command: str) -> str:
-        # Validate command
-        is_safe, reason = validate_command(command)
-        if not is_safe:
+        # 分级安全校验：blocked 硬拒；safe 直通；confirm 仅在权限系统已显式放行时执行
+        level, reason = classify_command_safety(command)
+        if level == "blocked":
             return f"Error: {reason}"
+        if level == "confirm":
+            from ..permissions.manager import get_permission_manager
+
+            if not get_permission_manager().is_command_approved(self.name, command):
+                return f"Error: {reason}"
 
         # 收敛批次③D：后台命令同样从会话 cwd 起跑（不捕获——进程长驻）
         # 收敛批次④A：显式 export/set 记进会话 env，经子进程 env 注入——
         # 不能用 set 前缀：cmd 的 %VAR% 在整行解析期展开，同行 set 完拿不到
         _session_env.update(_parse_env_assignments(command))
+        initial_cwd = _resolve_initial_cwd()
         command = _cd_prefix() + command
 
         try:
@@ -319,6 +365,7 @@ class RunBackgroundTool(BaseTool):
                 command,
                 stdout=out_fd,
                 stderr=asyncio.subprocess.STDOUT,
+                cwd=initial_cwd,
                 env=env,
             )
             os.close(out_fd)

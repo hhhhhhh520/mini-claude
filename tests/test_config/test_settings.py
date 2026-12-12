@@ -128,7 +128,7 @@ class TestSettingsBackwardCompatibility:
         # Note: default_model changed from "deepseek-chat" to "deepseek-v4-flash"
         assert settings.default_model == "deepseek-v4-flash"
         assert settings.max_sub_agents == 3
-        assert settings.max_iterations == 10
+        assert settings.max_iterations == 25
         assert settings.streaming_enabled is True
         assert settings.log_level == "INFO"
 

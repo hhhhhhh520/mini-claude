@@ -114,11 +114,14 @@ async def act_node(state: AgentState) -> dict:
                 "stop_reason": StopReason.ERROR,
             }
 
-        # Get available tools
-        tools = get_all_tools()
+        # Get available tools：子代理按显式白名单过滤全量注册表；主代理默认取精炼核心集（+MCP）
         allowed_tools = state.get("allowed_tools")
         if allowed_tools:
-            tools = [t for t in tools if t.get("name") in allowed_tools]
+            tools = [t for t in get_all_tools() if t.get("name") in allowed_tools]
+        else:
+            from ...tools import get_llm_tools
+
+            tools = get_llm_tools(include_tasks=bool(state.get("tasks")))
         litellm_tools = convert_tools_to_litellm(tools)
 
         # Convert messages
@@ -259,9 +262,34 @@ async def act_node(state: AgentState) -> dict:
                 pass  # metrics 初始化就失败了，无法记录
             if span:
                 span.set_attribute("error", str(e))
+            err_detail = str(e).strip()
+            err_short = (
+                f"{type(e).__name__}: {err_detail[:300]}" if err_detail else type(e).__name__
+            )
+            err_lower = err_short.lower()
+            non_retryable = any(
+                kw in err_lower
+                for kw in (
+                    "401",
+                    "402",
+                    "403",
+                    "authenticationerror",
+                    "invalid_api_key",
+                    "insufficient_balance",
+                    "余额不足",
+                    "permissiondenied",
+                )
+            )
+            if non_retryable:
+                return {
+                    "messages": [AIMessage(content=f"模型调用失败：{err_short}")],
+                    "errors": [f"Act error: {err_short}"],
+                    "retry_count": 3,
+                    "stop_reason": StopReason.ERROR,
+                }
             return {
-                "messages": [AIMessage(content="执行过程中发生错误，请检查任务描述或重试")],
-                "errors": [f"Act error: {type(e).__name__}"],
+                "messages": [AIMessage(content=f"执行过程中发生错误：{err_short}")],
+                "errors": [f"Act error: {err_short}"],
                 "stop_reason": StopReason.ERROR,
             }
 
@@ -489,6 +517,20 @@ async def _execute_tools(
             step_success = False
 
         if state_update:
+            # 批量 tool_calls 中途挂起（如等待确认）时，必须为剩余未执行的
+            # tool_call_id 补齐占位 ToolMessage，保持 assistant.tool_calls 与
+            # role=tool 消息严格 1:1 配对，防止下一轮续跑触发网关 400 协议报错。
+            from langchain_core.messages import ToolMessage
+
+            for remaining_tc in tool_calls[i + 1 :]:
+                new_messages.append(
+                    ToolMessage(
+                        content="因前序工具等待确认或中断，本次调用已暂缓，待确认后可重新执行。",
+                        name=remaining_tc.get("name", ""),
+                        tool_call_id=remaining_tc.get("id", ""),
+                        status="success",
+                    )
+                )
             # 提前返回（确认/错误）也要带上已产生的状态增量，不丢已完成的 todo 提交
             if state_extras:
                 state_update = {**state_extras, **state_update}

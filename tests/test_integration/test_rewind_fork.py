@@ -25,7 +25,7 @@ async def _drain_checkpoint_conns():
 def fake_provider(monkeypatch):
     from mini_claude.agent.nodes import _shared
 
-    provider = _shared.llm_provider
+    provider = _shared.get_llm_provider()
     msg = SimpleNamespace(content="好", tool_calls=None)
     response = SimpleNamespace(
         choices=[SimpleNamespace(message=msg)],

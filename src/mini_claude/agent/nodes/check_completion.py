@@ -1,12 +1,18 @@
 """Check completion node: Use LLM to determine if task is complete."""
 
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import HumanMessage, AIMessage, ToolMessage
 
 from ._shared import (
     AgentState,
     StopReason,
     logger,
 )
+
+
+def _is_tool_msg(msg) -> bool:
+    return isinstance(msg, ToolMessage) or (
+        isinstance(msg, HumanMessage) and bool(getattr(msg, "name", None))
+    )
 
 
 async def check_completion_node(state: AgentState) -> dict:
@@ -20,18 +26,17 @@ async def check_completion_node(state: AgentState) -> dict:
     current_task = state["current_task"]
     messages = state["messages"]
 
-    # 快速检查：如果最近有工具结果但没有 AI 的文本回复，直接返回 INCOMPLETE
+    # 快速检查：如果最近一条消息是工具结果（或最近一轮有工具结果但没有 AI 的最终文本回复），直接返回 INCOMPLETE
     # 这避免了 LLM 在还没告诉用户结果时就判断完成
     recent_messages = messages[-5:]
-    has_tool_result = any(
-        isinstance(m, HumanMessage) and hasattr(m, "name") and m.name for m in recent_messages
-    )
+    has_tool_result = any(_is_tool_msg(m) for m in recent_messages)
+    last_is_tool = bool(messages) and _is_tool_msg(messages[-1])
     has_ai_text_reply = any(
         isinstance(m, AIMessage) and m.content and len(m.content.strip()) > 5  # 有实质性回复
         for m in recent_messages
     )
 
-    if has_tool_result and not has_ai_text_reply:
+    if last_is_tool or (has_tool_result and not has_ai_text_reply):
         logger.debug("check_completion_node: has tool result but no AI reply, returning INCOMPLETE")
         return {"stop_reason": StopReason.CONTINUE}
 
@@ -39,7 +44,7 @@ async def check_completion_node(state: AgentState) -> dict:
     recent_messages = messages[-10:]
     messages_text = "\n".join(
         [
-            f"{'用户' if isinstance(m, HumanMessage) else '助手'}: {m.content[:300]}..."
+            f"{'工具结果' if _is_tool_msg(m) else ('用户' if isinstance(m, HumanMessage) else '助手')}: {str(m.content)[:300]}..."
             for m in recent_messages
             if m.content
         ]

@@ -46,9 +46,11 @@ class SpawnAgentTool(BaseTool):
     @property
     def description(self) -> str:
         base = (
-            "Spawn a sub-agent to handle a specific task. Use agent_type to select "
-            "a custom agent defined in .mini-claude/agents/*.md (own prompt + tool "
-            "restrictions); omit for a general-purpose agent."
+            "Spawn an isolated sub-agent to handle codebase exploration/research or focused "
+            "file changes. By default (wait=true) waits for completion and returns the sub-agent's "
+            "findings directly; set wait=false to run multiple sub-agents in parallel and collect "
+            "via get_result. Leave agent_type empty (or 'general-purpose') unless using a custom "
+            "agent from .mini-claude/agents/*.md."
         )
         try:
             from ..utils.agent_definitions import available_agent_names
@@ -80,8 +82,17 @@ class SpawnAgentTool(BaseTool):
                 "agent_type": {
                     "type": "string",
                     "description": (
-                        "Optional custom agent type defined in .mini-claude/agents/*.md"
+                        "Optional custom agent type defined in .mini-claude/agents/*.md "
+                        "(omit or pass 'general-purpose' for the default agent)"
                     ),
+                },
+                "wait": {
+                    "type": "boolean",
+                    "description": (
+                        "Wait for sub-agent completion and return its result directly (default: true). "
+                        "Set false only when launching multiple sub-agents in parallel."
+                    ),
+                    "default": True,
                 },
             },
             "required": ["task"],
@@ -154,21 +165,34 @@ class SpawnAgentTool(BaseTool):
             return messages[-1].content if messages else "No result"
 
     async def execute(
-        self, task: str, context: str = "", agent_id: str = None, agent_type: str = ""
+        self,
+        task: str,
+        context: str = "",
+        agent_id: str = None,
+        agent_type: str = "",
+        wait: bool = True,
     ) -> str:
         # Generate agent ID if not provided
         if not agent_id:
             agent_id = generate_agent_id("subagent")
 
         # 可定义子代理（收敛批次③B）：agent_type 命中定义则用自定义
-        # 提示词 + 定义的白名单；未知类型直接报错回流给 LLM 自纠
+        # 提示词 + 定义的白名单；常见内置通用别名（general-purpose/default/explore）
+        # 在无同名自定义文件时直接回退默认通用子代理，避免模型传内置名报错空转。
         definition = None
-        if agent_type:
+        clean_type = (agent_type or "").strip()
+        if clean_type:
             from ..utils.agent_definitions import get_agent_definition
 
-            definition = get_agent_definition(agent_type)
-            if definition is None:
-                return f"Error: 未知的 agent_type {agent_type!r}（检查 .mini-claude/agents/*.md）"
+            definition = get_agent_definition(clean_type)
+            if definition is None and clean_type.lower() not in (
+                "default",
+                "general",
+                "general-purpose",
+                "general_purpose",
+                "explore",
+            ):
+                return f"Error: 未知的 agent_type {clean_type!r}（检查 .mini-claude/agents/*.md）"
 
         # Create sub-agent task with full tool loop
         async def subagent_task(progress_callback=None):
@@ -254,7 +278,21 @@ class SpawnAgentTool(BaseTool):
                 pass
 
             await subagent_manager.spawn(agent_id, subagent_task)
-            return f"Spawned sub-agent: {agent_id}\nTask: {task}"
+            if wait:
+                info = await subagent_manager.wait_for_one(agent_id)
+                if info and info.status == AgentStatus.FAILED:
+                    return (
+                        f"Spawned sub-agent: {agent_id} (failed)\nTask: {task}\nError: {info.error}"
+                    )
+                sub_res = info.output if info and info.output is not None else "(no output)"
+                return (
+                    f"Spawned sub-agent: {agent_id} (completed)\nTask: {task}\n\nResult:\n{sub_res}"
+                )
+            return (
+                f"Spawned sub-agent: {agent_id} (running in background — "
+                f"use get_result(agent_id='{agent_id}', wait=True) to retrieve result)\n"
+                f"Task: {task}"
+            )
         except Exception as e:
             return f"Error spawning agent: {e}"
 

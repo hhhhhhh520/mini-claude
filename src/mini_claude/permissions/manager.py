@@ -92,6 +92,23 @@ class PermissionManager:
     def approve_session(self, tool: str, arg: str = "") -> None:
         self._session_approved.add(_ask_key(tool, arg))
 
+    def is_command_approved(self, tool_name: str, command: str) -> bool:
+        """判断需要确认的命令是否已被用户显式放行（bypass / allow 规则 / 会话确认）。"""
+        if not self.enabled:
+            return False
+        if self.mode == PermissionMode.BYPASS:
+            return True
+        if _ask_key(tool_name, command) in self._session_approved:
+            return True
+        tool_args = {"command": command}
+        for rule in self.deny_rules:
+            if match_rule(rule, tool_name, tool_args):
+                return False
+        for rule in self.allow_rules:
+            if match_rule(rule, tool_name, tool_args):
+                return True
+        return False
+
     # ---------- 裁决 ----------
 
     def decide(self, tool_name: str, tool_args: dict) -> Decision:
@@ -132,6 +149,24 @@ class PermissionManager:
             is_mutating = tool_name in MUTATING_TOOLS or tool_name.startswith(MCP_PREFIX)
             if is_mutating:
                 return Decision("deny", "plan 模式只读，禁止修改类操作")
+
+        # 5. 命令工具分级联动（安全直通 / 需确认走 ask / 硬禁直接 deny）：
+        #    - blocked：任何模式（含 bypass）硬拒绝，守住安全底线
+        #    - confirm：非常规命令/组合/pip install/git push 等在 default/accept_edits 下
+        #      走 ask 确认通道（用户回 yes 本次会话放行），bypass 或已会话放行则直接通过
+        if tool_name in ("run_command", "run_background"):
+            cmd = str(tool_args.get("command", "") or "")
+            if cmd.strip():
+                from ..utils.safety import classify_command_safety
+
+                level, reason = classify_command_safety(cmd)
+                if level == "blocked":
+                    return Decision("deny", reason)
+                if level == "confirm":
+                    if self.mode != PermissionMode.BYPASS:
+                        key = _ask_key(tool_name, primary_arg(tool_name, tool_args))
+                        if key not in self._session_approved:
+                            return Decision("ask", reason)
 
         return Decision("allow")
 

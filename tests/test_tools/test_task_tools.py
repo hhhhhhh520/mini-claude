@@ -32,7 +32,7 @@ def _clean(monkeypatch):
     # （tests/test_utils/test_safety*），这里旁路以保持跨平台可跑。
     import mini_claude.tools.bash as bash_mod
 
-    monkeypatch.setattr(bash_mod, "validate_command", lambda c: (True, "ok"))
+    monkeypatch.setattr(bash_mod, "classify_command_safety", lambda c: ("safe", "ok"))
     yield
     _background_processes.clear()
     _background_outputs.clear()

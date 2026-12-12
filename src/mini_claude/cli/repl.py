@@ -456,6 +456,7 @@ class REPLSession:
                 # Process with LangGraph
                 display.user_message(user_input)
                 display._streamed = False  # Reset streaming flag each turn
+                display._last_streamed_text = ""
                 display.show_thinking()
 
                 try:
@@ -494,10 +495,22 @@ class REPLSession:
                             },
                         )
 
+                        from ..agent.state import StopReason
+
                         self._process_result(result)
 
-                        if not display._streamed:
-                            display.agent_message(self._get_response_text(result))
+                        response_text = self._get_response_text(result)
+                        last_streamed = getattr(display, "_last_streamed_text", "")
+                        # 仅当最终回复确实已完整流式打印过（且不是等待确认的 ToolMessage /
+                        # 异常终止消息）时才跳过，防止多步循环里第 1 步吐过字就吞掉末轮回复。
+                        already_streamed_final = (
+                            display._streamed
+                            and result.get("stop_reason") != StopReason.WAITING_CONFIRMATION
+                            and bool(last_streamed.strip())
+                            and last_streamed.strip() == response_text.strip()
+                        )
+                        if not already_streamed_final:
+                            display.agent_message(response_text)
 
                         if settings.auto_save_enabled:
                             self._auto_save_session(settings)
@@ -530,6 +543,8 @@ class REPLSession:
                                 f"[yellow]Stop hook 阻断回合结束，自动续跑："
                                 f"{escape(hook_reason)}[/]"
                             )
+                            display._streamed = False
+                            display._last_streamed_text = ""
                             display.show_thinking()
                             turn_state = create_turn_increment(
                                 f"Stop hook 阻断回合结束，请继续完成任务：{hook_reason}",

@@ -4,21 +4,21 @@
 
 **迷你版 Claude Code** — 工具调用 + 主从多 Agent 并发，在一个 CLI 里跑完整开发循环。
 
-[![Python](https://img.shields.io/badge/Python-3.12-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/Tests-2136%20collected-brightgreen)](tests/)
-[![Tools](https://img.shields.io/badge/Tools-28-orange)](#可用工具28个)
+[![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](https://www.python.org)
+[![Tests](https://img.shields.io/badge/Tests-2351%20collected-brightgreen)](tests/)
+[![Tools](https://img.shields.io/badge/Tools-16%20core%20%2F%2028%20total-orange)](#可用工具28个默认精炼暴露16个核心工具)
 [![Models](https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Ollama-green)](#特性)
 
 </div>
 
 ## 特性
 
-- **工具调用**：支持文件操作、命令执行、Web搜索等工具
-- **主Agent + 子Agent并发**：主Agent保持对话连贯性，可启动多个子Agent并行处理
+- **工具调用**：默认向主模型暴露 **16 个高信噪比核心编程工具**（总注册 28 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、递归代码检索、命令与后台任务、Web 抓取、任务清单及子 Agent 探索/执行
+- **主Agent + 子Agent隔离协作**：主Agent保持上下文精炼，可通过 `spawn_agent` 派发子Agent执行代码库探索调研或独立文件修改（默认等待并直接带回结论，`wait=false` 支持后台并发 + `get_result` 收集）
 - **文件锁机制**：支持多Agent安全并行开发同一项目，自动检测冲突
-- **多模型支持**：Claude / OpenAI / Gemini / DeepSeek / Ollama
-- **混合CLI模式**：REPL交互 + 命令行参数
-- **安全设计**：命令白名单（禁止 `python -c`/`node -e`/`find -exec`）、路径验证、SSRF 防护、原子文件写入
+- **多模型支持**：Claude / OpenAI / Gemini / DeepSeek / Ollama 及任意本地 OpenAI 兼容端点（如 `llama-server`）
+- **混合CLI模式**：REPL交互 + 命令行参数（`--workspace` / `--model` 在 `repl`、`ask`、`ask --full` 统一生效）
+- **分层命令安全 + 权限联动**：硬安全红线（高危破坏、`.env`/`.ssh` 等敏感路径、`python -c`/`node -e`/`find -exec`/禁用模块）在任何模式下均硬拒；Windows/Unix 常用研发命令及安全组合命令（`&&`/`||`/`|`）直接放行；`pip install`、`git push`、重定向等非常规命令自动接入 `PermissionManager` 确认通道（回 `yes` 会话放行）
 - **会话持久化**：SQLite checkpoint + 启动时恢复提示，支持 `/resume` 断点续跑
 - **工具降级**：连续失败 3 次自动跳过工具，10 分钟后自动恢复
 - **Skills 系统**：从 `~/.mini-claude/skills/` 加载 SKILL.md，支持 `/skill` 调用和自动匹配
@@ -32,7 +32,7 @@
 - **多工作目录**：`/add-dir <目录>` 会话级追加工作根（路径校验对所有已注册根放行，保护路径与穿越检查不放松）
 - **后台任务**：`run_background` 输出落盘，`task_output`/`task_kill` 读取与终止（对齐 BashOutput/KillShell）
 - **模型热切换**：`/model <name>` 会话内即时切换（含子代理），`.env` 默认值不动
-- **测试规模**：2215 个测试用例（2026-09-28 实测收集数）
+- **测试规模**：2351 个测试用例（实测 `--collect-only` 收集数）
 
 ## 安装
 
@@ -252,25 +252,27 @@ ANTHROPIC_API_KEY=your-claude-key
 GOOGLE_API_KEY=your-gemini-key
 ```
 
-## 可用工具（28个）
+## 可用工具（28个，默认精炼暴露16个核心工具）
 
-### 文件操作 (8个)
+> 主 Agent 默认仅暴露 16 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 28 个工具。
+
+### 文件操作与代码检索 (8个)
 | 工具 | 功能 |
 |------|------|
-| `read_file` | 读取文件内容 |
-| `write_file` | 写入文件（自动检测冲突） |
-| `edit_file` | 编辑文件（自动检测冲突） |
-| `force_write` | 强制写入文件（忽略冲突） |
+| `read_file` | 读取文件内容（支持行区间） |
+| `write_file` | 写入文件（支持空文件创建、原子写与冲突检测） |
+| `edit_file` | 精确替换编辑文件（默认要求 `old_text` 唯一匹配防误改，`replace_all=true` 批量替换；自动兼容并保持 `CRLF`/`LF` 行尾） |
+| `force_write` | 强制写入文件（忽略锁冲突，按需开启） |
 | `list_dir` | 列出目录内容 |
-| `search_files` | 按名称搜索文件 |
-| `search_content` | 按内容搜索文件 |
-| `list_locks` | 查看文件锁状态 |
+| `search_files` | 默认递归按 glob 搜索文件（异步线程执行，自动跳过 `.git`/`node_modules`/`.venv`/`__pycache__`） |
+| `search_content` | 默认递归按文本或正则（`regex=true`）搜索代码内容（自动跳过噪音目录与二进制文件，超长单行按命中点截取上下文） |
+| `list_locks` | 查看文件锁状态（按需开启） |
 
 ### 命令执行 (4个)
 | 工具 | 功能 |
 |------|------|
-| `run_command` | 执行Shell命令（工作目录与显式 export/set 的环境变量均跨调用持久） |
-| `run_background` | 后台执行长时间命令 |
+| `run_command` | 执行Shell命令（默认在 `workspace_root` 起跑，`cd` 工作目录与显式 `export`/`set` 环境变量跨调用持久，精确保留真实退出码） |
+| `run_background` | 后台执行长时间命令（输出重定向落盘防管道阻塞） |
 | `task_output` | 读取后台任务输出（对齐 BashOutput） |
 | `task_kill` | 终止后台任务（对齐 KillShell） |
 
@@ -293,43 +295,46 @@ GOOGLE_API_KEY=your-gemini-key
 ### Agent协作 (8个)
 | 工具 | 功能 |
 |------|------|
-| `spawn_agent` | 启动单个子Agent（`agent_type` 可选 `.mini-claude/agents/*.md` 自定义类型：专属提示词+工具白名单） |
-| `spawn_parallel` | 并行启动多个子Agent（简单模式） |
-| `list_agents` | 查看所有子Agent状态 |
-| `get_result` | 获取子Agent结果 |
-| `plan_parallel` | 规划并行任务（智能模式） |
-| `execute_parallel` | 执行并行任务并自动汇总 |
-| `parallel_status` | 查看并行执行状态 |
-| `aggregate_results` | 汇总并行任务结果 |
+| `spawn_agent` | 启动隔离上下文子Agent执行代码探索调研或定向修改（默认 `wait=true` 同步等待并直接返回结论；兼容 `general-purpose` 及 `.mini-claude/agents/*.md` 自定义类型） |
+| `get_result` | 获取后台子Agent（`wait=false`）执行结果 |
+| `spawn_parallel` | 并行启动多个子Agent（按需开启） |
+| `list_agents` | 查看所有子Agent状态（按需开启） |
+| `plan_parallel` | 规划并行任务（智能依赖拓扑模式，按需开启） |
+| `execute_parallel` | 执行并行任务并自动汇总（按需开启） |
+| `parallel_status` | 查看并行执行状态（按需开启） |
+| `aggregate_results` | 汇总并行任务结果（按需开启） |
 
 ## 架构
 
 ```
 CLI Layer (main.py, repl.py)
     ↓
+Agent Loop (LangGraph: THINK → ACT → OBSERVE + 系统级异常恢复)
+    ↓
 LLM Layer (LiteLLM Provider)
     ↓
-Tool Layer (file_ops, bash, web_search, agent_spawn)
+Tool & Gate Layer (PreToolUse Hook → PermissionManager → ToolRegistry)
     ↓
-Lock Layer (file_lock.py - 并发控制)
+Lock & Persistence Layer (file_lock.py + AsyncSqliteSaver)
 ```
-
-> 注：`web_fetch/weather/web_search` 为同步阻塞调用，单用户 CLI 下可接受；
-> 并行 agent 高频抓取时会互拖，介意者请先用缓存或串行，异步化待排期。
 
 ## 项目结构
 
 ```
 mini-claude/
 ├── src/mini_claude/
-│   ├── cli/          # CLI入口 + 命令处理器
-│   ├── agent/        # Agent核心（LangGraph状态机）
-│   ├── tools/        # 工具层（22个工具）
+│   ├── cli/          # CLI入口 + REPL + 模块化斜杠命令处理器
+│   ├── agent/        # Agent核心（精简 LangGraph 状态机 + 子代理管理）
+│   ├── tools/        # 工具层（28个注册工具，默认暴露16个核心工具）
+│   ├── mcp/          # MCP客户端（stdio + streamable HTTP + OAuth 2.0）
+│   ├── hooks/        # Hooks十事件调度与执行器
+│   ├── permissions/  # 四模式 + Tool(specifier) 细粒度权限裁决
 │   ├── skills/       # Skills系统（加载/注册/调用）
-│   ├── llm/          # LLM抽象层 + 系统提示词
-│   ├── config/       # Pydantic配置管理
-│   └── utils/        # 工具函数（含file_lock）
-└── tests/            # 测试（1772 个用例）
+│   ├── llm/          # LLM抽象层 + 系统提示词与环境块装配
+│   ├── config/       # Pydantic分层配置管理
+│   ├── monitoring/   # 指标、健康检查与 OpenTelemetry 追踪
+│   └── utils/        # 安全分级、文件历史回退、文件锁、CLAUDE.md 加载等
+└── tests/            # 测试套件（2351 个用例）
 ```
 
 ## License

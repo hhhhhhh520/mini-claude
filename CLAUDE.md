@@ -5,24 +5,29 @@
 基于 LangGraph 状态机与 LiteLLM 统一接口的多 Agent CLI 编程助手。
 
 **核心特性**:
-- THINK→PLAN→ACT→OBSERVE 四阶段状态机循环
-- 支持 Claude/OpenAI/DeepSeek/Gemini/Ollama 五种模型提供商
-- 22个内置工具：文件操作、命令执行、Web搜索、Agent协作、任务清单；另有 MCP 动态工具（mcp__ 前缀）
-- Hooks（PreToolUse/PostToolUse/Stop）与权限（四模式+allow/ask/deny）都在 ToolRegistry.execute 单一裁决点收口
-- 子 Agent 并行执行 + 文件锁机制
-- SQLite 会话持久化 + REPL 交互
+- `THINK → ACT → OBSERVE` 精简自然主循环（仅系统/LLM 级故障进 `HANDLE_ERROR → RETRY`，普通工具报错经 `ToolMessage` 自然回流模型自纠，无伪造计划消息与硬编码模板截胡）
+- 支持 Claude/OpenAI/DeepSeek/Gemini/Ollama 及任意 OpenAI 兼容本地端点
+- 28 个注册工具（默认向主模型暴露 16 个高信噪比核心工具 `CORE_LLM_TOOLS` + 动态 `mcp_*` 工具；`EXPOSE_ALL_TOOLS=true` 可展开全量）
+- Hooks（十事件）与权限（四模式 + allow/ask/deny + 命令三级安全联动）都在 `ToolRegistry.execute` 单一裁决点收口
+- 子 Agent 上下文隔离探索/执行（默认 `wait=True` 同步返回结论）+ 文件锁机制
+- SQLite 会话持久化 + REPL 交互 + `/rewind` 对话与代码回退
 
 ## 安全约束
 
-### 命令白名单禁止项
+### 命令分级安全（`classify_command_safety` + `PermissionManager` 联动）
 
-以下命令/flag 已从白名单移除，不可恢复：
+以下命令/flag 属**硬安全红线（`blocked`）**，任何权限模式（含 `bypass`）均硬拒不可恢复：
 - `python -c` / `python3 -c` — 允许任意代码执行
-- `node -e` — 允许任意代码执行
-- `find -exec` — 允许任意命令执行
-- `python -m subprocess/os/sys/ctypes/runpy/http.server/webbrowser/telnetlib/ftplib` — 模块级黑名单（匹配模块本身及其任意父包，带点条目如 `http.server` 同样生效）
-- `pip install` / `pip3 install` / `pip -r/-e`（含 `python -m pip ...` 形式）— 供应链敞口，进 confirmation（拒+文案，与 `pip uninstall` 对称，ISSUE-019）
-- `python <带目录成分的.py>` 在工作区外拒绝（`validate_path`）；纯文件名放行是刻意保留的旧行为，改白名单时别顺手堵死
+- `node -e` / `--eval` / `-p` / `--print` — 允许任意代码执行
+- `find -exec` / `-execdir` / `-ok` — 允许任意命令执行
+- `python -m subprocess/os/sys/ctypes/runpy/http.server/webbrowser/telnetlib/ftplib` — 模块级黑名单（匹配模块本身及其任意父包，带点条目如 `http.server` 同样生效；`-m <合法模块>` 之后的参数归属目标模块，不按 python 自身 flag 误拦）
+- `python <带目录成分的.py>` — 相对路径按会话 `cwd`/`workspace_root` 解析后校验，越出工作区硬拒；纯文件名放行保持既有契约
+- 高危破坏模式（`DANGEROUS_PATTERNS`）、命令替换/混淆注入（反引号、`$(...)`、`\xNN` 等）及 `rm` 系统禁区
+
+以下属**确认级（`confirm`）**，在 `default`/`accept_edits` 模式下经 `PermissionManager.decide` 抛 `PermissionAskRequired` 走用户确认通道（回 `yes` 本次会话放行，`bypass` 模式或 `allow` 规则免确认）：
+- `pip install` / `pip3 install` / `pip -r/-e` / `pip uninstall` / `git push` / `git reset --hard` 等 `CONFIRMATION_REQUIRED_PATTERNS`
+- 未在直通白名单内的非常规命令或带文件重定向（`>`/`>>`/`<`）的命令
+- 注：`validate_command()` / `validate_command_v2()` 保持严格白名单布尔语义不变（供底层安全单测使用）；`run_command` / `run_background` 默认在 `settings.workspace_root` 起跑，且 Windows 下通过独立临时 `.rc`/`.cwd` 文件捕获真实退出码（防止末尾 `cd` 把非零退出码覆盖为 `0`）
 
 ### 敏感路径守卫（2026-10-02 拍板）
 
@@ -33,7 +38,8 @@
 
 - `/rewind` 的代码回退依赖 `utils/file_history.py` 会话日志：**只有走 `_atomic_write` 的三个工具（write/edit/force_write）被记录**，run_command 等侧门修改与跨会话修改不在恢复范围（诚实边界，勿对外夸大）；日志同路径只记最早一次、回放即消费；`_atomic_write` 里 `record_before_write` 必须在任何写动作之前，且失败静默（旁路设施不弄断写入）
 
-- `edit_file` 使用 `check_file_write`（非 `check_file_read`），阻止编辑工作区外文件
+- `edit_file` 使用 `check_file_write`（非 `check_file_read`），阻止编辑工作区外文件；默认要求 `old_text` 唯一匹配（多处命中拒改防误伤，`replace_all=True` 显式批量替换），并兼容保持原文件 `CRLF`/`LF` 行尾；`write_file` 允许 `content=""` 创建空文件
+- `search_files` / `search_content` 统一在 `asyncio.to_thread` 中递归执行并原地剪枝 `DEFAULT_IGNORED_DIRS`（`.git`/`node_modules`/`.venv`/`__pycache__` 等），禁止改回主线程同步无剪枝 `glob`（会在大仓库冻结事件循环）
 - 多工作目录（`/add-dir`）：额外根注册在 `safety._additional_roots`（会话级），`validate_path` 三处 workspace 比较点以 OR 并入；主 workspace 的既有比较逻辑不动，额外根走 `_within_roots`（**必须带 os.sep 守卫**——根 `D:\proj` 不得放行 `D:\projects`）；PROTECTED_PATHS 与穿越检查不因多根放松
 - `web_fetch` 阻断 SSRF：禁止 localhost、私有 IP、link-local、file:// 协议；域名通过 `socket.getaddrinfo()` 预解析 IP 防 DNS 重绑定；手动重定向循环（最多 5 跳），每跳校验目标地址
 - 文件写入使用 temp+rename 原子操作，防止进程崩溃导致文件损坏
@@ -42,9 +48,10 @@
 
 ### 子代理隔离
 
-- 子代理白名单定义在 `SpawnAgentTool.ALLOWED_TOOLS` 类常量（非硬编码）
+- 子代理白名单定义在 `SUBAGENT_ALLOWED_TOOLS`（`SpawnAgentTool.ALLOWED_TOOLS` 单一事实源）
 - 子代理模式使用 `contextvars` 实现 asyncio 协程级隔离，无竞态条件
 - 子代理禁止 `run_command`、`spawn_agent`、`spawn_parallel`
+- `spawn_agent` 默认通用提示词支持**代码探索调研**与**先读后改**，默认 `wait=True` 同步返回子代理结论（`wait=False` 后台并发配合 `get_result`），并兼容 `general-purpose`/`default`/`explore` 内置别名；子代理写文件失败时不得提前收工，只读子代理文本总结收工同样触发 `SubagentStop` hook
 
 ### Hooks 与权限约束
 
@@ -94,7 +101,7 @@
 
 - `ask --json` 只打最终 JSON 一行（中间输出全静默），失败打 `{"error": ...}` 再 exit 1
 - 任何退出路径（ask/repl/未来新入口）都要进 `finally` 清后台进程 + 关 checkpoint 连接
-- `main()` 经 `ctx.obj` 下发的 group 上下文（workspace/model/debug）必须在**每个子命令入口**应用——此前只在 `repl` 应用，`ask` 静默写错目录（ISSUE-031，2026-10-17 已修）；新增子命令时同一处别漏
+- `main()` 经 `ctx.obj` 下发的 group 上下文（workspace/model/debug）必须在**每个子命令入口**（`repl`、`ask`、`ask --full`）应用；流式输出后须比对 `display._last_streamed_text`，已完整流式打印的最终回复不得重复渲染第二遍，而确认挂起/非流式末轮消息不得被旧 `_streamed` 标记吞掉
 
 ### 依赖与 CI 约束
 
@@ -109,7 +116,7 @@
 - **缩减持久化历史只有一条路：播种新 thread**（`/compact` 的做法）：messages 挂裸 `add`，`aupdate_state` 走同一 reducer 只能拼接；压缩结果写入全新 thread_id 即纯替换，旧线程 checkpoint 链保留，会话切换后 `_rewind_configurable` 必须作废。act 内 `handle_token_budget` 的自动压缩只作用于当次 prompt，**不回写 checkpoint**
 - 摘要/截断产物的近端尾部可能切在 assistant(tool_calls) 与 tool 结果中间——持久化前必须修剪孤儿 tool 结果（`compact_handler._drop_orphan_tool_results`），否则违反下一条线格式红线
 - **Task v2（tools/tasks.py）的 state.tasks 是唯一事实源**：全量替换语义（与 todos 同纪律，不进 turn increment）；工具拿不到 state，act 每轮派发前把 state.tasks 传入 execute_single_tool、变更经 `state_extras["tasks"]` 全量替换回 state；模块级 store 只服务 ask 无 checkpoint 场景，**act 每轮必须用 state.tasks 覆盖 store**（rewind 分叉才不会发散）。task_create/task_update/task_list/task_get 在 execute_single_tool 特化分支处理，不走通用 execute_tool
-- **工具结果一律 `ToolMessage` 回传（role=tool + tool_call_id + status），禁止 HumanMessage 文本**；assistant 历史消息必须携带 tool_calls 不许剥（ISSUE-026：Qwen 类网关按消息形状判定函数调用模式，形状偏离即从第二轮起退化为 `<tool_call>` 正文）。确认挂起标 `status="success"`（挂起不是执行错误）；改工具循环必须含"真 key 多步任务 E2E 无泄漏"验收
+- **工具结果一律 `ToolMessage` 回传（role=tool + tool_call_id + status），禁止 HumanMessage 文本**；assistant 历史消息必须携带 tool_calls 不许剥（ISSUE-026：Qwen 类网关按消息形状判定函数调用模式，形状偏离即从第二轮起退化为 `<tool_call>` 正文）。确认挂起标 `status="success"`（挂起不是执行错误）；**批量 `tool_calls` 中途遇确认挂起提前返回时，必须为剩余未执行的 `tool_call_id` 补齐占位 `ToolMessage`**，保持 1:1 配对防网关 400；`todo_write` 在所有项全部 `completed` 收尾时允许 `0` 个 `in_progress`
 - checkpoint 序列化类型必须注册 serde 白名单（`graph.py` JsonPlusSerializer `allowed_msgpack_modules`），CI 已开 `LANGGRAPH_STRICT_MSGPACK=true`——往 state 塞新自定义类型时同步注册，否则 CI 硬失败（ISSUE-027）
 - 系统提示与 skills **不写入** `state["messages"]`：由 `act_node` 在每次 LLM 调用时经 `build_system_messages()` 前置（不进持久化历史、不被摘要/截断吃掉）
 - CLAUDE.md 加载链与 @import（utils/claudemd.py）：用户级 → 项目级 → CLAUDE.local.md；`@path` 引用最多 5 跳防环；**改展开逻辑必须保持两个语义**——总量字符预算全局共享递减、缺失引用原文保留

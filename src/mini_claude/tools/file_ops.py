@@ -1,10 +1,13 @@
 """File operation tools with file locking for parallel agent support."""
 
+import asyncio
+import fnmatch
 import os
-import glob as glob_module
+import re
 import tempfile
 import contextvars
-from typing import Dict, Any
+from pathlib import PurePosixPath
+from typing import Dict, Any, List, Optional, Tuple
 
 from .base import BaseTool, register_tool
 from ..utils.file_lock import file_lock_manager
@@ -14,8 +17,69 @@ from ..utils.safety import (
     truncate_content,
 )
 
+# 搜索工具默认剪枝的高噪音目录（防止阻塞事件循环及污染搜索结果）
+DEFAULT_IGNORED_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        ".venv",
+        "venv",
+        "env",
+        "__pycache__",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        ".tox",
+        ".nox",
+        ".eggs",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        "target",
+    }
+)
 
-def _diff_preview_reason(path: str, new_content: str, old_text=None, new_text=None) -> str:
+
+def _matches_glob(rel_posix: str, filename: str, pattern: str) -> bool:
+    """跨平台递归友好的 glob 匹配：
+    - 纯文件名模式（如 '*.py'、'*'）在任意层级按文件名匹配；
+    - 带路径模式（如 '**/*.py'、'src/**/*.py'）兼容根目录与任意嵌套子目录。
+    """
+    pat = pattern.replace("\\", "/").strip()
+    if pat in ("", "*"):
+        return True
+    if "/" not in pat:
+        return fnmatch.fnmatch(filename, pat)
+
+    # 兼容 '**/*.py' 匹配根目录 'foo.py' 以及 'a/b/foo.py'
+    candidates = [pat]
+    while pat.startswith("**/"):
+        pat = pat[3:]
+        candidates.append(pat)
+    rel_obj = PurePosixPath(rel_posix)
+    for cand in candidates:
+        if "/" not in cand and fnmatch.fnmatch(filename, cand):
+            return True
+        if fnmatch.fnmatch(rel_posix, cand):
+            return True
+        try:
+            if rel_obj.match(cand):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _diff_preview_reason(
+    path: str,
+    new_content: str,
+    old_text: Optional[str] = None,
+    new_text: Optional[str] = None,
+    replace_all: bool = False,
+) -> str:
     """P4-3：为路径确认生成 unified diff 变更预览（附加到 reason）。
 
     - write/force_write：现有内容 vs 新内容
@@ -35,7 +99,8 @@ def _diff_preview_reason(path: str, new_content: str, old_text=None, new_text=No
             old_content = ""
 
     if old_text is not None:
-        applied = old_content.replace(old_text, new_text or "")
+        count = -1 if replace_all else 1
+        applied = old_content.replace(old_text, new_text or "", count)
         old_side, new_side = old_content, applied
     else:
         old_side, new_side = old_content, new_content
@@ -58,7 +123,7 @@ def _diff_preview_reason(path: str, new_content: str, old_text=None, new_text=No
     return f"{header}\n```diff\n{text}\n```"
 
 
-def _atomic_write(path: str, content: str) -> None:
+def _atomic_write(path: str, content: str, newline: Optional[str] = None) -> None:
     """Write file atomically using temp+rename pattern.
 
     This prevents file corruption if the process crashes mid-write.
@@ -72,7 +137,7 @@ def _atomic_write(path: str, content: str) -> None:
     dir_name = os.path.dirname(path) or "."
     fd, tmp_path = tempfile.mkstemp(dir=dir_name, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
             f.write(content)
         os.replace(tmp_path, path)  # 原子操作
     except BaseException:
@@ -328,7 +393,11 @@ class EditFileTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "[PREFERRED] Edit a file by replacing specific text. Use this tool instead of sed or other shell commands. Finds old_text and replaces with new_text."
+        return (
+            "[PREFERRED] Edit a file by exact text replacement. By default old_text must match "
+            "uniquely in the file to prevent accidental edits at the wrong location; include "
+            "enough surrounding lines to disambiguate, or set replace_all=true to replace all occurrences."
+        )
 
     @property
     def parameters(self) -> Dict[str, Any]:
@@ -341,18 +410,28 @@ class EditFileTool(BaseTool):
                 },
                 "old_text": {
                     "type": "string",
-                    "description": "Text to find and replace",
+                    "description": "Exact text to find (must be unique unless replace_all is true)",
                 },
                 "new_text": {
                     "type": "string",
-                    "description": "Text to replace with",
+                    "description": "Replacement text",
+                },
+                "replace_all": {
+                    "type": "boolean",
+                    "description": "Replace every occurrence of old_text in the file (default: false)",
+                    "default": False,
                 },
             },
             "required": ["path", "old_text", "new_text"],
         }
 
-    async def execute(self, path: str, old_text: str, new_text: str) -> str:
+    async def execute(
+        self, path: str, old_text: str, new_text: str, replace_all: bool = False
+    ) -> str:
         from mini_claude.config.settings import settings
+
+        if not old_text:
+            return "Error: 'old_text' cannot be empty. Use write_file to create or overwrite files."
 
         # Resolve relative path to workspace
         if not os.path.isabs(path):
@@ -377,7 +456,13 @@ class EditFileTool(BaseTool):
                 e.path,
                 e.reason
                 + "\n\n"
-                + _diff_preview_reason(path, old_content, old_text=old_text, new_text=new_text),
+                + _diff_preview_reason(
+                    path,
+                    old_content,
+                    old_text=old_text,
+                    new_text=new_text,
+                    replace_all=replace_all,
+                ),
             )
         if not is_valid:
             return f"Error: {reason}"
@@ -393,23 +478,59 @@ class EditFileTool(BaseTool):
         if has_conflict:
             await file_lock_manager.release_lock(path, agent_id)
             return (
-                f"Error: Conflict detected - {conflict_details}\nUse 'force_edit' to force apply."
+                f"Error: Conflict detected - {conflict_details}\n"
+                "Use 'force_write' to overwrite if intentional."
             )
 
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            # newline="" 保留原文件真实行尾（CRLF vs LF），避免编辑后破坏行尾一致性
+            with open(path, "r", encoding="utf-8", newline="") as f:
                 content = f.read()
 
-            if old_text not in content:
-                return (
-                    f"Error: Text not found in file '{os.path.basename(path)}'. "
-                    f"Text may have changed since last read. "
-                    f"Use read_file to get the latest content before editing."
+            uses_crlf = "\r\n" in content
+            exact_count = content.count(old_text)
+
+            if exact_count > 0:
+                if exact_count > 1 and not replace_all:
+                    return (
+                        f"Error: Found {exact_count} occurrences of old_text in "
+                        f"'{os.path.basename(path)}'. Include more surrounding context in "
+                        "old_text to make it unique, or set replace_all=True to replace all."
+                    )
+                adj_new = new_text
+                if uses_crlf and "\r\n" not in new_text and "\n" in new_text:
+                    adj_new = new_text.replace("\n", "\r\n")
+                new_content = (
+                    content.replace(old_text, adj_new)
+                    if replace_all
+                    else content.replace(old_text, adj_new, 1)
                 )
+            else:
+                # CRLF / LF 归一化回退匹配（解决 Windows 文件 CRLF 与模型输出 LF 不一致）
+                norm_content = content.replace("\r\n", "\n")
+                norm_old = old_text.replace("\r\n", "\n")
+                norm_count = norm_content.count(norm_old)
+                if norm_count == 0:
+                    return (
+                        f"Error: Text not found in file '{os.path.basename(path)}'. "
+                        "Text may have changed since last read. "
+                        "Use read_file to get the latest content before editing."
+                    )
+                if norm_count > 1 and not replace_all:
+                    return (
+                        f"Error: Found {norm_count} occurrences of old_text in "
+                        f"'{os.path.basename(path)}'. Include more surrounding context in "
+                        "old_text to make it unique, or set replace_all=True to replace all."
+                    )
+                norm_new = new_text.replace("\r\n", "\n")
+                replaced_norm = (
+                    norm_content.replace(norm_old, norm_new)
+                    if replace_all
+                    else norm_content.replace(norm_old, norm_new, 1)
+                )
+                new_content = replaced_norm.replace("\n", "\r\n") if uses_crlf else replaced_norm
 
-            new_content = content.replace(old_text, new_text, 1)
-
-            _atomic_write(path, new_content)
+            _atomic_write(path, new_content, newline="")
 
             # Update version tracking
             await file_lock_manager.update_version(path, agent_id)
@@ -475,7 +596,7 @@ class ListDirTool(BaseTool):
 
 
 class SearchFilesTool(BaseTool):
-    """Search for files by pattern."""
+    """Search for files by pattern (recursive by default, skipping ignored dirs)."""
 
     @property
     def name(self) -> str:
@@ -483,7 +604,10 @@ class SearchFilesTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "[PREFERRED] Search for files matching a glob pattern. Use this instead of shell 'find' command. Example: '**/*.py' finds all Python files."
+        return (
+            "[PREFERRED] Recursively search for files matching a glob pattern (e.g. '*.py', "
+            "'src/**/*.ts'). Automatically skips .git, node_modules, .venv, __pycache__, dist, build."
+        )
 
     @property
     def parameters(self) -> Dict[str, Any]:
@@ -492,18 +616,26 @@ class SearchFilesTool(BaseTool):
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Glob pattern to search for (e.g., '**/*.py')",
+                    "description": "Glob pattern to search for (e.g. '*.py' or 'src/**/*.py')",
                 },
                 "path": {
                     "type": "string",
-                    "description": "Base directory to search from",
+                    "description": "Base directory to search from (default: workspace root)",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of matching paths to return (default: 200)",
+                    "default": 200,
                 },
             },
             "required": ["pattern"],
         }
 
-    async def execute(self, pattern: str, path: str = ".") -> str:
+    async def execute(self, pattern: str, path: str = ".", max_results: int = 200) -> str:
         from mini_claude.config.settings import settings
+
+        if not pattern or not pattern.strip():
+            return "Error: 'pattern' cannot be empty"
 
         # Resolve relative path to workspace
         if not os.path.isabs(path):
@@ -513,20 +645,40 @@ class SearchFilesTool(BaseTool):
         is_valid, reason = checker.check_path(path)
         if not is_valid:
             return f"Error: {reason}"
+        if not os.path.isdir(path):
+            return f"Error: Directory not found: {path}"
+
+        def _walk_files() -> List[str]:
+            matched: List[str] = []
+            pat_parts = set(pattern.replace("\\", "/").split("/"))
+            for root, dirs, files in os.walk(path):
+                # 原地剪枝噪音目录（若 pattern 显式点名某目录则放行该目录）
+                dirs[:] = [
+                    d for d in sorted(dirs) if d not in DEFAULT_IGNORED_DIRS or d in pat_parts
+                ]
+                for fname in sorted(files):
+                    full = os.path.join(root, fname)
+                    rel = os.path.relpath(full, path)
+                    rel_posix = rel.replace("\\", "/")
+                    if _matches_glob(rel_posix, fname, pattern):
+                        matched.append(rel)
+            return matched
 
         try:
-            matches = glob_module.glob(pattern, recursive=True, root_dir=path)
+            matches = await asyncio.to_thread(_walk_files)
             if not matches:
                 return f"No files found matching: {pattern}"
-
-            return "\n".join(sorted(matches))
-
+            limit = max(1, int(max_results))
+            if len(matches) > limit:
+                shown = "\n".join(matches[:limit])
+                return f"{shown}\n... [{len(matches) - limit} more files omitted]"
+            return "\n".join(matches)
         except Exception as e:
             return f"Error searching files: {e}"
 
 
 class SearchContentTool(BaseTool):
-    """Search for content in files."""
+    """Search for text or regex in files recursively, skipping ignored/binary files."""
 
     @property
     def name(self) -> str:
@@ -534,7 +686,10 @@ class SearchContentTool(BaseTool):
 
     @property
     def description(self) -> str:
-        return "Search for text content in files"
+        return (
+            "[PREFERRED] Recursively search file contents by literal text or regex across the "
+            "workspace. Automatically skips .git, node_modules, .venv, __pycache__, and binary files."
+        )
 
     @property
     def parameters(self) -> Dict[str, Any]:
@@ -543,22 +698,48 @@ class SearchContentTool(BaseTool):
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Text to search for",
+                    "description": "Text or regular expression to search for",
                 },
                 "pattern": {
                     "type": "string",
-                    "description": "Glob pattern for files to search (e.g., '*.py')",
+                    "description": "Optional file glob filter (e.g. '*.py', 'src/**/*.ts'; default: '*')",
                 },
                 "path": {
                     "type": "string",
-                    "description": "Base directory to search from",
+                    "description": "Base directory to search from (default: workspace root)",
+                },
+                "regex": {
+                    "type": "boolean",
+                    "description": "Treat query as a regular expression (default: false)",
+                    "default": False,
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Match case-sensitively (default: false)",
+                    "default": False,
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum matching lines to return (default: 50)",
+                    "default": 50,
                 },
             },
             "required": ["query"],
         }
 
-    async def execute(self, query: str, pattern: str = "*", path: str = ".") -> str:
+    async def execute(
+        self,
+        query: str,
+        pattern: str = "*",
+        path: str = ".",
+        regex: bool = False,
+        case_sensitive: bool = False,
+        max_results: int = 50,
+    ) -> str:
         from mini_claude.config.settings import settings
+
+        if not query:
+            return "Error: 'query' cannot be empty"
 
         # Resolve relative path to workspace
         if not os.path.isabs(path):
@@ -568,39 +749,89 @@ class SearchContentTool(BaseTool):
         is_valid, reason = checker.check_path(path)
         if not is_valid:
             return f"Error: {reason}"
+        if not os.path.isdir(path):
+            return f"Error: Directory not found: {path}"
+
+        flags = 0 if case_sensitive else re.IGNORECASE
+        compiled_re: Optional[re.Pattern] = None
+        if regex:
+            try:
+                compiled_re = re.compile(query, flags)
+            except re.error as err:
+                return f"Error: Invalid regex pattern: {err}"
+
+        needle = query if case_sensitive else query.lower()
+        limit = max(1, int(max_results))
+
+        def _search_sync() -> Tuple[List[str], bool]:
+            results: List[str] = []
+            pat_parts = set((pattern or "*").replace("\\", "/").split("/"))
+
+            for root, dirs, files in os.walk(path):
+                dirs[:] = [
+                    d for d in sorted(dirs) if d not in DEFAULT_IGNORED_DIRS or d in pat_parts
+                ]
+                for fname in sorted(files):
+                    full_path = os.path.join(root, fname)
+                    rel_path = os.path.relpath(full_path, path)
+                    rel_posix = rel_path.replace("\\", "/")
+
+                    if not _matches_glob(rel_posix, fname, pattern or "*"):
+                        continue
+
+                    try:
+                        size = os.path.getsize(full_path)
+                    except OSError:
+                        continue
+                    if size == 0 or size > 1_000_000:
+                        continue
+
+                    ok_read, _ = checker.check_file_read(full_path, require_confirmation=False)
+                    if not ok_read:
+                        continue
+
+                    # 快速二进制嗅探：前 2KB 含空字节则跳过
+                    try:
+                        with open(full_path, "rb") as bf:
+                            sample = bf.read(2048)
+                        if b"\x00" in sample:
+                            continue
+                        with open(full_path, "r", encoding="utf-8", errors="replace") as tf:
+                            for line_no, line in enumerate(tf, 1):
+                                match_pos = -1
+                                if compiled_re is not None:
+                                    m = compiled_re.search(line)
+                                    if m:
+                                        match_pos = m.start()
+                                else:
+                                    hay = line if case_sensitive else line.lower()
+                                    match_pos = hay.find(needle)
+                                if match_pos >= 0:
+                                    clean = line.rstrip("\r\n")
+                                    if len(clean) > 300:
+                                        start = max(0, match_pos - 120)
+                                        end = min(len(clean), match_pos + 180)
+                                        prefix = "..." if start > 0 else ""
+                                        suffix = "..." if end < len(clean) else ""
+                                        snippet = f"{prefix}{clean[start:end].strip()}{suffix}"
+                                    else:
+                                        snippet = clean.strip()
+                                    results.append(f"{rel_path}:{line_no}: {snippet}")
+                                    if len(results) >= limit:
+                                        return results, True
+                    except OSError:
+                        continue
+
+            return results, False
 
         try:
-            results = []
-            files = glob_module.glob(pattern, recursive=True, root_dir=path)
-
-            for file_path in files:
-                full_path = os.path.join(path, file_path)
-                if os.path.isdir(full_path):
-                    continue
-
-                # Skip large files (>1MB) to prevent memory issues
-                try:
-                    if os.path.getsize(full_path) > 1_000_000:
-                        continue
-                except OSError:
-                    continue
-
-                is_valid, _ = checker.check_file_read(full_path)
-                if not is_valid:
-                    continue
-
-                try:
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        for i, line in enumerate(f, 1):
-                            if query.lower() in line.lower():
-                                results.append(f"{file_path}:{i}: {line.strip()}")
-                                if len(results) > 50:  # Limit results
-                                    return "\n".join(results) + "\n... [truncated]"
-                except Exception:
-                    continue
-
-            return "\n".join(results) or f"No matches found for: {query}"
-
+            results, truncated = await asyncio.to_thread(_search_sync)
+            if not results:
+                return f"No matches found for: {query}"
+            out = "\n".join(results)
+            if truncated:
+                out += f"\n... [truncated at {limit} matches]"
+            return out
         except Exception as e:
             return f"Error searching content: {e}"
 

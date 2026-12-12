@@ -13,16 +13,12 @@ from .nodes import (
     plan_node,
     act_node,
     observe_node,
-    reflect_node,
-    check_completion_node,
     handle_error_node,
     retry_node,
     should_continue_router,
 )
 from .routers import (
     route_after_observe,
-    route_after_reflect,
-    route_completion_check,
     route_on_error,
 )
 
@@ -42,29 +38,18 @@ def build_agent_graph(checkpointer_path: str = "sessions.db"):
 
     必须在运行中的事件循环里调用（见下方 checkpointer 注释）。
 
-    Graph structure (8 nodes):
-        THINK → PLAN → ACT → OBSERVE → REFLECT → CHECK_COMPLETION → (循环/END)
-                                          ↓
-                                    HANDLE_ERROR → RETRY → ACT
-
-    新增功能：
-    - 反思机制（reflect_node，仅复杂任务）
-    - 错误恢复机制（handle_error + retry）
-    - 任务完成检查（check_completion）
-    - 统一的路由函数
+    Graph structure (5 nodes):
+        THINK → ACT → OBSERVE → (continue: THINK / complete: END)
+                         ↓ (error: LLM/系统级故障)
+                   HANDLE_ERROR → RETRY → ACT
     """
     # Create the graph
     graph = StateGraph(AgentState)
 
-    # 核心节点
+    # 核心节点：直接把控制权交给 LLM，不插伪造计划、不插硬编码模板拦截、不做多余裁判调用
     graph.add_node("think", think_node)
-    graph.add_node("plan", plan_node)
     graph.add_node("act", act_node)
     graph.add_node("observe", observe_node)
-
-    # 新增节点
-    graph.add_node("reflect", reflect_node)
-    graph.add_node("check_completion", check_completion_node)
     graph.add_node("handle_error", handle_error_node)
     graph.add_node("retry", retry_node)
 
@@ -72,8 +57,7 @@ def build_agent_graph(checkpointer_path: str = "sessions.db"):
     graph.set_entry_point("think")
 
     # 主流程边
-    graph.add_edge("think", "plan")
-    graph.add_edge("plan", "act")
+    graph.add_edge("think", "act")
     graph.add_edge("act", "observe")
 
     # 条件路由：observe 后
@@ -81,30 +65,9 @@ def build_agent_graph(checkpointer_path: str = "sessions.db"):
         "observe",
         route_after_observe,
         {
-            "reflect": "reflect",  # 复杂任务：先反思
-            "continue": "check_completion",  # 简单任务：直接检查完成度
-            "error": "handle_error",  # 错误处理
-            "complete": END,  # 任务完成
-        },
-    )
-
-    # Reflect 后进入 check_completion
-    graph.add_conditional_edges(
-        "reflect",
-        route_after_reflect,
-        {
-            "continue": "check_completion",
-        },
-    )
-
-    # 条件路由：check_completion 后
-    graph.add_conditional_edges(
-        "check_completion",
-        route_completion_check,
-        {
-            "complete": END,  # 任务完成
-            "incomplete": "think",  # 继续循环
-            "retry": "retry",  # 重试
+            "continue": "think",  # 有工具调用/结果，继续下一轮推理
+            "error": "handle_error",  # 系统/LLM 级故障恢复
+            "complete": END,  # LLM 直接回复完毕 / 等待确认 / 达到上限 / 空转
         },
     )
 
@@ -171,38 +134,27 @@ def build_agent_graph_simple():
 
 
 def build_agent_graph_no_checkpoint():
-    """Build agent graph without checkpointer (for testing)."""
+    """Build agent graph without checkpointer (for testing and sub-agents)."""
     graph = StateGraph(AgentState)
 
     graph.add_node("think", think_node)
-    graph.add_node("plan", plan_node)
     graph.add_node("act", act_node)
     graph.add_node("observe", observe_node)
-    graph.add_node("reflect", reflect_node)
-    graph.add_node("check_completion", check_completion_node)
     graph.add_node("handle_error", handle_error_node)
     graph.add_node("retry", retry_node)
 
     graph.set_entry_point("think")
-    graph.add_edge("think", "plan")
-    graph.add_edge("plan", "act")
+    graph.add_edge("think", "act")
     graph.add_edge("act", "observe")
 
     graph.add_conditional_edges(
         "observe",
         route_after_observe,
         {
-            "reflect": "reflect",
-            "continue": "check_completion",
+            "continue": "think",
             "error": "handle_error",
             "complete": END,
         },
-    )
-    graph.add_conditional_edges("reflect", route_after_reflect, {"continue": "check_completion"})
-    graph.add_conditional_edges(
-        "check_completion",
-        route_completion_check,
-        {"complete": END, "incomplete": "think", "retry": "retry"},
     )
     graph.add_conditional_edges("handle_error", route_on_error, {"retry": "retry", "abort": END})
     graph.add_edge("retry", "act")

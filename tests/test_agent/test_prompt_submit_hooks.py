@@ -53,9 +53,10 @@ class TestHookContextReachesSystemMessages:
             captured.append(list(messages or []))
             return {"content": "好的", "tool_calls": None}
 
+        provider = _shared.get_llm_provider()
         with (
-            patch.object(_shared.llm_provider, "chat_stream_with_tools", side_effect=fake_stream),
-            patch.object(_shared.llm_provider, "chat", side_effect=fake_stream),
+            patch.object(provider, "chat_stream_with_tools", side_effect=fake_stream),
+            patch.object(provider, "chat", side_effect=fake_stream),
         ):
             state = create_initial_state("随便说句话")
             state["hook_context"] = "本回合特殊约定：回答必须以 HOOK-OK 结尾"

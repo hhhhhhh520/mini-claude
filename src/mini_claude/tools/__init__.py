@@ -1,6 +1,6 @@
 """Tools module - exports all tools and provides helper functions."""
 
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from .base import BaseTool, ToolRegistry, tool_registry, register_tool
 from .file_ops import (
@@ -72,9 +72,59 @@ from .dependencies import (
 )
 
 
+# 默认对主 Agent LLM 暴露的 15 个高信噪比核心编程工具（参考 Claude Code / pi 工具精简原则）：
+# 剔除非编程工具（weather）、底层锁调试（list_locks / force_write）及重叠的多套并行/任务工具，
+# 大幅降低每轮 Schema Token 开销与小模型选错工具的概率。
+# 全部工具仍注册在 ToolRegistry 中（execute_tool / 子代理白名单 / EXPOSE_ALL_TOOLS=true 完整可用）。
+CORE_LLM_TOOLS = frozenset(
+    {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+        "search_content",
+        "run_command",
+        "run_background",
+        "task_output",
+        "task_kill",
+        "web_search",
+        "web_fetch",
+        "todo_write",
+        "exit_plan_mode",
+        "spawn_agent",
+        "get_result",
+    }
+)
+
+TASK_V2_TOOLS = frozenset({"task_create", "task_update", "task_list", "task_get"})
+
+
 def get_all_tools() -> List[Dict[str, Any]]:
     """Get all registered tool definitions."""
     return tool_registry.get_all_definitions()
+
+
+def get_llm_tools(
+    expose_all: Optional[bool] = None,
+    include_tasks: bool = False,
+) -> List[Dict[str, Any]]:
+    """获取默认发送给主 Agent LLM 的精简核心工具定义列表（含动态 MCP 工具）。"""
+    all_defs = tool_registry.get_all_definitions()
+    if expose_all is None:
+        from mini_claude.config.settings import settings
+
+        expose_all = bool(getattr(settings, "expose_all_tools", False))
+    if expose_all:
+        return all_defs
+
+    allowed = set(CORE_LLM_TOOLS)
+    if include_tasks:
+        allowed |= TASK_V2_TOOLS
+
+    return [
+        t for t in all_defs if t.get("name") in allowed or str(t.get("name", "")).startswith("mcp_")
+    ]
 
 
 def get_tool(name: str) -> BaseTool:
@@ -168,7 +218,9 @@ __all__ = [
     "get_dependency_graph",
     "reset_dependency_graph",
     # Helper functions
+    "CORE_LLM_TOOLS",
     "get_all_tools",
+    "get_llm_tools",
     "get_tool",
     "execute_tool",
     "list_tools",

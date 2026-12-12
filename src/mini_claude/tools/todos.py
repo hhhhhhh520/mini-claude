@@ -49,8 +49,11 @@ def validate_todos(todos: Any) -> List[str]:
         elif status == "in_progress":
             in_progress_count += 1
 
-    if todos and in_progress_count != 1:
-        errors.append(f"非空清单必须恰好一个 in_progress，当前 {in_progress_count} 个")
+    all_completed = (
+        bool(todos) and not errors and all(item.get("status") == "completed" for item in todos)
+    )
+    if todos and not all_completed and in_progress_count != 1:
+        errors.append(f"非空未完成清单必须恰好一个 in_progress，当前 {in_progress_count} 个")
 
     return errors
 

@@ -97,8 +97,10 @@ class AgentDisplay:
             sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
         self.console = Console()
         self._streaming_text = ""
+        self._last_streamed_text = ""
         self._is_streaming = False
-        self._streamed = False  # Whether streaming output was used in current turn
+        self._is_streaming_tool = False
+        self._streamed = False  # Whether streaming text output was used in current turn
         self._suggestion_display = SuggestionDisplay(self.console)
 
     def welcome(self):
@@ -130,21 +132,33 @@ class AgentDisplay:
     def start_stream(self):
         """Start streaming output."""
         self._streaming_text = ""
+        self._last_streamed_text = ""
         self._is_streaming = True
+        self._is_streaming_tool = False
         self._streamed = True
         self.console.print("\n[bold blue]Assistant:[/] ", end="")
 
     def stream_token(self, token: str):
         """Stream a single token."""
-        if not self._is_streaming:
+        if not self._is_streaming or self._is_streaming_tool:
+            if self._is_streaming_tool:
+                sys.stdout.write(")\n")
+                sys.stdout.flush()
+                self._is_streaming_tool = False
             self.start_stream()
         self._streaming_text += token
+        self._last_streamed_text = self._streaming_text
         # Print token directly (no formatting during stream)
         print(token, end="", flush=True)
 
     def end_stream(self):
         """End streaming output."""
-        if self._is_streaming:
+        if self._is_streaming_tool:
+            sys.stdout.write(")\n")
+            sys.stdout.flush()
+            self._is_streaming_tool = False
+            self._is_streaming = False
+        elif self._is_streaming:
             print()  # New line after streaming
             self._is_streaming = False
             # Don't re-render - content was already printed during streaming
@@ -152,8 +166,13 @@ class AgentDisplay:
 
     def show_tool_call_start(self, tool_name: str):
         """Display tool call start (for streaming)."""
+        if self._is_streaming_tool:
+            sys.stdout.write(")")
+        elif self._is_streaming:
+            print()
         self._streaming_text = ""
         self._is_streaming = True
+        self._is_streaming_tool = True
         self._current_tool = tool_name
         # Use sys.stdout for immediate output on Windows
         sys.stdout.write(f"\n[tool] {tool_name}(")

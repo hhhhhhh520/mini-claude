@@ -10,10 +10,9 @@ def route_after_observe(state: AgentState) -> str:
     """Observe 节点后的路由
 
     Returns:
-        "reflect": 进入反思节点（复杂任务）
-        "continue": 继续执行 check_completion
-        "error": 进入错误处理
-        "complete": 任务完成，结束
+        "continue": 本轮有工具调用，继续下一轮 THINK → ACT
+        "error": 发生系统/LLM 级错误，进入错误处理
+        "complete": LLM 已给出最终回复 / 等待确认 / 达到上限 / 空转，结束本回合
     """
     stop_reason = state.get("stop_reason", StopReason.CONTINUE)
 
@@ -21,31 +20,14 @@ def route_after_observe(state: AgentState) -> str:
 
     if stop_reason == StopReason.ERROR:
         return "error"
-    elif stop_reason == StopReason.IDLE_LOOP:
-        # 空转视为完成（LLM 直接回复了，没有调用工具）
+    elif stop_reason in (
+        StopReason.IDLE_LOOP,
+        StopReason.TASK_COMPLETE,
+        StopReason.MAX_ITERATIONS,
+        StopReason.WAITING_CONFIRMATION,
+    ):
         return "complete"
-    elif stop_reason == StopReason.TASK_COMPLETE:
-        return "complete"
-    elif stop_reason == StopReason.MAX_ITERATIONS:
-        return "complete"
-    elif stop_reason == StopReason.WAITING_CONFIRMATION:
-        # 等待用户确认，停止执行
-        return "complete"
-    else:
-        # 对于复杂任务，先进行反思（结果缓存到 state 避免重复分析）
-        from .complexity import TaskComplexityAnalyzer, ComplexityLevel
-
-        complexity_level = state.get("_complexity_level")
-        if complexity_level is None:
-            current_task = state.get("current_task", "")
-            analyzer = TaskComplexityAnalyzer()
-            complexity = analyzer.analyze(current_task)
-            complexity_level = complexity.level
-            # 缓存到 state（TypedDict 运行时不阻止额外 key）
-            state["_complexity_level"] = complexity_level  # type: ignore[misc]
-        if complexity_level == ComplexityLevel.COMPLEX:
-            return "reflect"
-        return "continue"
+    return "continue"
 
 
 def route_after_reflect(state: AgentState) -> str:

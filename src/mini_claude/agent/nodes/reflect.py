@@ -3,7 +3,7 @@
 import json
 from typing import Dict, List
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from ._shared import (
     AgentState,
@@ -96,13 +96,19 @@ async def reflect_node(state: AgentState) -> dict:
                                 "args": tc.get("args", {}),
                             }
                         )
-            # Human 消息中的工具结果
-            if isinstance(msg, HumanMessage) and hasattr(msg, "name") and msg.name:
-                content = msg.content or ""
-                is_success = "error" not in content.lower() and "失败" not in content
+            # ToolMessage / 旧 HumanMessage 中的工具结果
+            if isinstance(msg, ToolMessage) or (
+                isinstance(msg, HumanMessage) and hasattr(msg, "name") and msg.name
+            ):
+                content = str(msg.content or "")
+                is_success = (
+                    getattr(msg, "status", "success") != "error"
+                    and "error" not in content.lower()
+                    and "失败" not in content
+                )
                 tool_results.append(
                     {
-                        "name": msg.name,
+                        "name": getattr(msg, "name", None) or "tool",
                         "success": is_success,
                         "content_preview": content[:200] if len(content) > 200 else content,
                     }
