@@ -6,14 +6,14 @@
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](https://www.python.org)
 [![Tests](https://img.shields.io/badge/Tests-2354%20collected-brightgreen)](tests/)
-[![Tools](https://img.shields.io/badge/Tools-17%20core%20%2F%2029%20total-orange)](#可用工具29个默认精炼暴露17个核心工具)
+[![Tools](https://img.shields.io/badge/Tools-17%20core%20%2F%2030%20total-orange)](#可用工具30个默认精炼暴露17个核心工具)
 [![Models](https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Ollama-green)](#特性)
 
 </div>
 
 ## 特性
 
-- **工具调用**：默认向主模型暴露 **17 个高信噪比核心编程工具**（总注册 29 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、任务清单及子 Agent 探索/执行
+- **工具调用**：默认向主模型暴露 **17 个高信噪比核心编程工具**（总注册 30 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、计划审批、任务清单及子 Agent 探索/执行
 - **主Agent + 子Agent隔离协作**：主Agent保持上下文精炼，可通过 `spawn_agent` 派发子Agent执行代码库探索调研或独立文件修改（默认等待并直接带回结论，`wait=false` 支持后台并发 + `get_result` 收集）
 - **文件锁机制**：支持多Agent安全并行开发同一项目，自动检测冲突
 - **多模型支持**：Claude / OpenAI / Gemini / DeepSeek / Ollama 及任意本地 OpenAI 兼容端点（如 `llama-server`）
@@ -252,9 +252,9 @@ ANTHROPIC_API_KEY=your-claude-key
 GOOGLE_API_KEY=your-gemini-key
 ```
 
-## 可用工具（29个，默认精炼暴露17个核心工具）
+## 可用工具（30个，默认精炼暴露17个核心工具）
 
-> 主 Agent 默认仅暴露 17 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 29 个工具。
+> 主 Agent 默认仅暴露 17 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 30 个工具。
 
 ### 文件操作与代码检索 (8个)
 | 工具 | 功能 |
@@ -283,10 +283,11 @@ GOOGLE_API_KEY=your-gemini-key
 | `web_fetch` | 抓取网页正文（含 SSRF 防护） |
 | `weather` | 天气查询 |
 
-### 持久记忆 (1个)
+### 持久记忆与计划模式 (2个)
 | 工具 | 功能 |
 |------|------|
 | `memory_save` | 跨会话保存项目约定、避坑经验或用户偏好到 `CLAUDE.local.md` / `CLAUDE.md` / `~/.mini-claude/CLAUDE.md`（内置敏感凭据拦截与重复项跳过） |
+| `exit_plan_mode` | 在只读 `plan` 模式下提交实施计划等待人工审批，批准后自动切换至 `accept_edits` 执行 |
 
 ### 任务清单 (5个)
 | 工具 | 功能 |
@@ -330,7 +331,7 @@ mini-claude/
 ├── src/mini_claude/
 │   ├── cli/          # CLI入口 + REPL + 模块化斜杠命令处理器
 │   ├── agent/        # Agent核心（精简 LangGraph 状态机 + 子代理管理）
-│   ├── tools/        # 工具层（29个注册工具，默认暴露17个核心工具）
+│   ├── tools/        # 工具层（30个注册工具，默认暴露17个核心工具）
 │   ├── mcp/          # MCP客户端（stdio + streamable HTTP + OAuth 2.0）
 │   ├── hooks/        # Hooks十事件调度与执行器
 │   ├── permissions/  # 四模式 + Tool(specifier) 细粒度权限裁决

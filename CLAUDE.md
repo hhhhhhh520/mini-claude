@@ -7,7 +7,7 @@
 **核心特性**:
 - `THINK → ACT → OBSERVE` 精简自然主循环（仅系统/LLM 级故障进 `HANDLE_ERROR → RETRY`，普通工具报错经 `ToolMessage` 自然回流模型自纠，无伪造计划消息与硬编码模板截胡）
 - 支持 Claude/OpenAI/DeepSeek/Gemini/Ollama 及任意 OpenAI 兼容本地端点
-- 29 个注册工具（默认向主模型暴露 17 个高信噪比核心工具 `CORE_LLM_TOOLS` + 动态 `mcp_*` 工具；`EXPOSE_ALL_TOOLS=true` 可展开全量）
+- 30 个注册工具（默认向主模型暴露 17 个高信噪比核心工具 `CORE_LLM_TOOLS` + 动态 `mcp_*` 工具；`EXPOSE_ALL_TOOLS=true` 可展开全量）
 - Hooks（十事件）与权限（四模式 + allow/ask/deny + 命令三级安全联动）都在 `ToolRegistry.execute` 单一裁决点收口
 - 子 Agent 上下文隔离探索/执行（默认 `wait=True` 同步返回结论）+ 文件锁机制
 - SQLite 会话持久化（`/reset`/`/load`/`/resume` 同步新 thread 状态）+ 双通道持久记忆（`CLAUDE*.md` + `memory_save`）+ `/profile` 画像注入 + `/rewind` 对话与代码回退
