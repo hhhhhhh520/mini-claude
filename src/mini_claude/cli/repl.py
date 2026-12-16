@@ -102,15 +102,43 @@ class REPLSession:
         self._pending_task_seed = None
 
     def _get_profile_manager(self) -> UserProfileManager:
-        """Get or create profile manager."""
+        """Get or create profile manager using configured user_profile_path."""
         if self._profile_manager is None:
-            self._profile_manager = UserProfileManager()
+            from mini_claude.config.settings import settings
+
+            self._profile_manager = UserProfileManager(profile_path=settings.user_profile_path)
         return self._profile_manager
 
+    def apply_preferred_model(self, model: str) -> None:
+        """Apply preferred model immediately to current runtime session."""
+        if not model:
+            return
+        from mini_claude.config.settings import settings
+        from ..agent.nodes import _shared
+
+        settings.default_model = model
+        _shared.rebuild_llm_provider(model)
+
     def _load_profile(self) -> UserProfile:
-        """Load user profile on startup."""
+        """Load user profile on startup and apply persisted preferred_model if not overridden."""
+        import os
+
+        from mini_claude.config.settings import settings
+
         manager = self._get_profile_manager()
+        profile_exists = os.path.isfile(manager.get_profile_path())
         self._profile = manager.load_profile()
+        if profile_exists:
+            # 仅当磁盘已存在用户保存过的 profile，且未通过环境变量/.env 显式指定 DEFAULT_MODEL 时采用偏好模型
+            if (
+                self._profile.preferred_model
+                and "DEFAULT_MODEL" not in os.environ
+                and settings.default_model == "deepseek-v4-flash"
+            ):
+                self.apply_preferred_model(self._profile.preferred_model)
+            if settings.workspace_root:
+                manager.add_recent_project(settings.workspace_root)
+                self._profile = manager.load_profile()
         logger.debug("Profile loaded", model=self._profile.preferred_model)
         return self._profile
 
@@ -573,7 +601,10 @@ class REPLSession:
             except EOFError:
                 display.console.print("\n[dim]Goodbye![/]")
                 self.running = False
-                self._save_profile()
+                if self._profile_manager and __import__("os").path.isfile(
+                    self._profile_manager.get_profile_path()
+                ):
+                    self._save_profile()
                 break
             except Exception as e:
                 display.show_error(str(e))

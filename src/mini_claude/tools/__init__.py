@@ -26,6 +26,7 @@ from .web_search import WebSearchTool
 from .web_fetch import WebFetchTool
 from .weather import WeatherTool
 from .todos import TodoWriteTool, validate_todos
+from .memory_tool import MemorySaveTool
 from .plan_mode import ExitPlanModeTool
 from .tasks import (
     TaskCreateTool,
@@ -91,6 +92,7 @@ CORE_LLM_TOOLS = frozenset(
         "web_search",
         "web_fetch",
         "todo_write",
+        "memory_save",
         "exit_plan_mode",
         "spawn_agent",
         "get_result",
@@ -179,9 +181,10 @@ __all__ = [
     "WebSearchTool",
     "WebFetchTool",
     "WeatherTool",
-    # Todos
+    # Todos & Memory
     "TodoWriteTool",
     "validate_todos",
+    "MemorySaveTool",
     # Plan mode
     "ExitPlanModeTool",
     # Tasks (v2)

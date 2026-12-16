@@ -397,9 +397,10 @@ You have access to the following tools:
 - task_output(task_id, tail_bytes?): Read background task output
 - task_kill(task_id): Terminate a background task
 
-### Sub-Agent & Progress Management
+### Sub-Agent, Memory & Progress Management
 - spawn_agent(task, context?, agent_id?, agent_type?, wait?): Delegate codebase exploration, research, or isolated file changes to a sub-agent (by default wait=true waits and returns its result directly; set wait=false for background concurrency and collect with get_result)
 - get_result(agent_id, wait?): Retrieve result of a background sub-agent launched with wait=false
+- memory_save(content, scope?): Persist a concise, reusable rule, user preference, or confirmed project pitfall across sessions ('local' -> CLAUDE.local.md, 'project' -> CLAUDE.md, 'user' -> ~/.mini-claude/CLAUDE.md). Never save secrets.
 - todo_write(todos): Maintain the session task checklist. Pass the COMPLETE list each time; items are {{content, status: pending|in_progress|completed, active_form?}}. Exactly ONE item must be in_progress while you work. Use it for multi-step tasks (3+ steps); skip it for trivial requests.
 - exit_plan_mode(plan): In read-only plan mode, submit your plan for user approval to enter execution mode
 
@@ -508,6 +509,47 @@ def build_env_block() -> str:
     return "\n".join(lines)
 
 
+def _load_user_profile_context() -> str:
+    """加载用户显式保存过的 /profile 画像偏好（仅在 profile 文件真实存在时注入）。"""
+    from pathlib import Path
+    import json
+
+    raw_path = getattr(settings, "user_profile_path", "")
+    if not raw_path:
+        return ""
+    profile_file = Path(raw_path).expanduser()
+    if not profile_file.is_file():
+        return ""
+    try:
+        data = json.loads(profile_file.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+
+    lines: List[str] = []
+    lang = str(data.get("preferred_language") or "").strip()
+    if lang:
+        lines.append(f"- Preferred response language: {lang}")
+
+    workflows = [str(w).strip() for w in (data.get("common_workflows") or []) if str(w).strip()]
+    if workflows:
+        lines.append("- Preferred workflows:")
+        for wf in workflows[:10]:
+            lines.append(f"  * {wf}")
+
+    custom_prompts = data.get("custom_prompts") or {}
+    if isinstance(custom_prompts, dict) and custom_prompts:
+        lines.append("- Custom user instructions:")
+        for k, v in list(custom_prompts.items())[:10]:
+            if str(k).strip() and str(v).strip():
+                lines.append(f"  * [{str(k).strip()}]: {str(v).strip()}")
+
+    if not lines:
+        return ""
+    return "<user_profile>\n" + "\n".join(lines) + "\n</user_profile>"
+
+
 def build_system_messages(hook_context: str = "") -> list:
     """构造前置给 LLM 的系统消息（LiteLLM 格式）：系统提示 + CLAUDE.md + skills + hook 注入.
 
@@ -547,6 +589,20 @@ def build_system_messages(hook_context: str = "") -> list:
                 )
         except Exception as e:
             logger.debug("claudemd injection failed: %s", e)
+
+    # Inject persisted UserProfile (/profile language, workflows, custom prompts)
+    try:
+        profile_block = _load_user_profile_context()
+        if profile_block:
+            system_msgs.append(
+                {
+                    "role": "system",
+                    "content": "以下偏好来自用户画像（/profile），请在本会话中遵守：\n\n"
+                    + profile_block,
+                }
+            )
+    except Exception as e:
+        logger.debug("profile injection failed: %s", e)
 
     # UserPromptSubmit hook 注入的回合级上下文（P5 对齐 Claude Code）
     hook_ctx = (hook_context or "").strip()

@@ -621,14 +621,15 @@ class TestCoreFundamentalsUpgrade:
         assert "Calling read_file or list_dir first" not in prompt
         assert "search_content" in prompt and "read_file" in prompt and "edit_file" in prompt
 
-    def test_default_llm_toolset_pruned_to_core_16_while_preserving_mcp_and_registry(self):
-        """主 Agent 默认仅暴露 16 个高信噪比核心工具（剔除 weather/重叠并行等），同时保留注册表与 MCP 透传."""
+    def test_default_llm_toolset_pruned_to_core_17_while_preserving_mcp_and_registry(self):
+        """主 Agent 默认仅暴露 17 个高信噪比核心工具（含 memory_save，剔除 weather/重叠并行等），同时保留注册表与 MCP 透传."""
         from mini_claude.tools import CORE_LLM_TOOLS, get_all_tools, get_llm_tools
 
         default_names = {t["name"] for t in get_llm_tools(expose_all=False)}
         assert default_names == set(CORE_LLM_TOOLS)
-        assert len(default_names) == 16
+        assert len(default_names) == 17
         assert "get_result" in default_names
+        assert "memory_save" in default_names
         assert "weather" not in default_names
         assert "plan_parallel" not in default_names
         assert "list_locks" not in default_names
@@ -637,10 +638,10 @@ class TestCoreFundamentalsUpgrade:
         with_tasks = {t["name"] for t in get_llm_tools(expose_all=False, include_tasks=True)}
         assert {"task_create", "task_update", "task_list", "task_get"}.issubset(with_tasks)
 
-        # 全量注册表与 expose_all=True 保持全部 28 个工具不丢失
+        # 全量注册表与 expose_all=True 保持全部 29 个工具不丢失
         all_names = {t["name"] for t in get_llm_tools(expose_all=True)}
         assert all_names == {t["name"] for t in get_all_tools()}
-        assert "weather" in all_names and len(all_names) >= 28
+        assert "weather" in all_names and len(all_names) >= 29
 
     @pytest.mark.asyncio
     async def test_spawn_agent_accepts_general_purpose_alias_and_returns_result_by_default(
@@ -701,3 +702,151 @@ class TestCoreFundamentalsUpgrade:
                 {"content": "步骤2", "status": "pending"},
             ]
         )
+
+
+# =============================================================================
+# 5. 会话记忆真读写 + UserProfile 注入 + memory_save 主动长期记忆回归
+# =============================================================================
+
+
+class TestMemoryAndProfileSystem:
+    @pytest.mark.asyncio
+    async def test_reset_and_save_load_truly_affect_sqlite_checkpointer(
+        self, isolated_graph_llm, tmp_path, monkeypatch
+    ):
+        """/reset 必须真正隔断旧 checkpointer 历史；/save + /load 必须把存档播种进 checkpointer 让模型可见."""
+        from mini_claude.agent import graph as graph_mod
+        from mini_claude.agent.state import create_turn_increment
+        from mini_claude.cli.commands.base import CommandContext
+        from mini_claude.cli.commands.session_handler import SessionCommandHandler
+        from mini_claude.cli.repl import REPLSession
+        from mini_claude.config.settings import settings
+        from mini_claude.utils import session as session_mod
+
+        db_path = str(tmp_path / "mem_ckpt.db")
+        monkeypatch.setattr(settings, "session_db_path", db_path)
+        monkeypatch.setattr(session_mod, "_session_manager", None)
+
+        _, seen_messages = isolated_graph_llm([_make_llm_response("记住了")])
+        await graph_mod.close_checkpoint_connections()
+        try:
+            graph = graph_mod.get_agent_graph()
+            repl = REPLSession()
+            handler = SessionCommandHandler()
+            disp = MagicMock()
+
+            # 第 1 轮：写入暗号
+            r1 = await graph.ainvoke(
+                create_turn_increment("我的暗号是7788", thread_id=repl.thread_id),
+                {"configurable": {"thread_id": repl.thread_id}},
+            )
+            repl._process_result(r1)
+
+            # /save demo_slot
+            await handler.handle(
+                CommandContext(session=repl, command="/save", args="demo_slot", display=disp)
+            )
+
+            # /reset：之后再发消息，LLM 不得再看到 "我的暗号是7788"
+            await handler.handle(
+                CommandContext(session=repl, command="/reset", args="", display=disp)
+            )
+            await graph.ainvoke(
+                create_turn_increment("reset后的新问题", thread_id=repl.thread_id),
+                {"configurable": {"thread_id": repl.thread_id}},
+            )
+            non_sys_after_reset = [m["content"] for m in seen_messages[-1] if m["role"] != "system"]
+            assert non_sys_after_reset == ["reset后的新问题"], (
+                f"/reset 后旧记忆未清空：{non_sys_after_reset}"
+            )
+
+            # /load demo_slot：之后再发消息，LLM 必须看到存档里的 "我的暗号是7788"
+            await handler.handle(
+                CommandContext(session=repl, command="/load", args="demo_slot", display=disp)
+            )
+            await graph.ainvoke(
+                create_turn_increment("我们刚才的暗号是什么", thread_id=repl.thread_id),
+                {"configurable": {"thread_id": repl.thread_id}},
+            )
+            non_sys_after_load = [m["content"] for m in seen_messages[-1] if m["role"] != "system"]
+            assert "我的暗号是7788" in non_sys_after_load, (
+                f"/load 后模型未看到已恢复的历史：{non_sys_after_load}"
+            )
+        finally:
+            await graph_mod.close_checkpoint_connections()
+            monkeypatch.setattr(session_mod, "_session_manager", None)
+
+    def test_user_profile_injected_into_system_messages_when_present(self, tmp_path, monkeypatch):
+        """保存过的 UserProfile（语言偏好/工作流/自定义指令）必须注入 build_system_messages."""
+        from mini_claude.config.settings import settings
+        from mini_claude.llm.prompts import build_system_messages
+        from mini_claude.utils.profile import UserProfile, UserProfileManager
+
+        pfile = tmp_path / "profile.json"
+        monkeypatch.setattr(settings, "user_profile_path", str(pfile))
+
+        # profile 文件尚未创建时不注入噪音块
+        msgs_before = "\n".join(m["content"] for m in build_system_messages())
+        assert "<user_profile>" not in msgs_before
+
+        # 保存用户画像后，下一次构造系统消息即刻包含偏好
+        mgr = UserProfileManager(profile_path=str(pfile))
+        prof = UserProfile(
+            preferred_model="spark2_5",
+            preferred_language="zh-CN",
+            common_workflows=["提交前运行 ruff check"],
+            custom_prompts={"style": "先给结论再展开"},
+        )
+        assert mgr.save_profile(prof) is True
+
+        msgs_after = "\n".join(m["content"] for m in build_system_messages())
+        assert "<user_profile>" in msgs_after
+        assert "zh-CN" in msgs_after
+        assert "提交前运行 ruff check" in msgs_after
+        assert "先给结论再展开" in msgs_after
+
+        # Windows 记事本 / PowerShell 5.1 Set-Content -Encoding UTF8 带 BOM 的 JSON 也必须正常解析
+        raw_json = pfile.read_text(encoding="utf-8")
+        pfile.write_bytes(b"\xef\xbb\xbf" + raw_json.encode("utf-8"))
+        assert (
+            UserProfileManager(profile_path=str(pfile)).load_profile().preferred_model == "spark2_5"
+        )
+        msgs_bom = "\n".join(m["content"] for m in build_system_messages())
+        assert "先给结论再展开" in msgs_bom
+
+    @pytest.mark.asyncio
+    async def test_memory_save_tool_persists_deduplicates_blocks_secrets_and_loads_in_prompt(
+        self, tmp_path, monkeypatch
+    ):
+        """memory_save 支持 local/project/user 写入、幂等去重、拦截密钥，且写入后自动被 build_system_messages 加载."""
+        from mini_claude.config.settings import settings
+        from mini_claude.llm.prompts import build_system_messages
+        from mini_claude.tools.memory_tool import MemorySaveTool
+
+        monkeypatch.setattr(settings, "workspace_root", str(tmp_path))
+        monkeypatch.setattr(settings, "claude_md_enabled", True)
+        tool = MemorySaveTool()
+
+        # 1. 首次写入 local（CLAUDE.local.md）
+        r1 = await tool.execute(content="本项目测试统一加 --basetemp 参数", scope="local")
+        assert r1.startswith("Memory saved (local)"), r1
+        assert (tmp_path / "CLAUDE.local.md").is_file()
+
+        # 2. 重复写入同一条自动跳过
+        r2 = await tool.execute(content="本项目测试统一加 --basetemp 参数", scope="local")
+        assert "already exists" in r2
+
+        # 3. 拦截 API Key 等敏感凭据写入记忆文件
+        r_secret = await tool.execute(
+            content="记住密钥 sk-abcdefghijklmnopqrstuvwxyz123456", scope="local"
+        )
+        assert r_secret.startswith("Error:") and "敏感凭据" in r_secret
+        assert "sk-abcdef" not in (tmp_path / "CLAUDE.local.md").read_text(encoding="utf-8")
+
+        # 4. 下一轮 build_system_messages 自动读取该条记忆
+        sys_joined = "\n".join(m["content"] for m in build_system_messages())
+        assert "本项目测试统一加 --basetemp 参数" in sys_joined
+
+        # 5. plan 只读模式下 memory_save 被权限管理器拒绝
+        pm_plan = PermissionManager(mode=PermissionMode.PLAN, enabled=True)
+        assert pm_plan.decide("memory_save", {"content": "x"}).action == "deny"

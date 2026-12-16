@@ -33,7 +33,7 @@ _IMPORT_TOKEN_RE = re.compile(r"(?<![\w@])@([^\s@]+)")
 def _read_capped(path: Path) -> str:
     """读取单个 CLAUDE.md，超限截断；读不了返回空串。"""
     try:
-        content = path.read_text(encoding="utf-8", errors="replace")
+        content = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError as e:
         logger.debug("CLAUDE.md unreadable", path=str(path), error=str(e))
         return ""
@@ -146,25 +146,74 @@ def load_claude_md(
     return "\n\n".join(parts)
 
 
-def append_project_memory(text: str, workspace_root=None) -> str:
-    """向项目级 CLAUDE.md 追加一条记忆（/memory add 与 `#` 快速追加共用）。
+def save_memory_entry(
+    text: str,
+    scope: str = "local",
+    workspace_root: Optional[Union[str, Path]] = None,
+    home_dir: Optional[Union[str, Path]] = None,
+) -> tuple:
+    """持久化写入一条长期记忆（供 memory_save 工具、/memory add 与 `#` 共用）。
 
-    文件不存在时创建（带最小头注释）。返回写入的文件路径；任何 IO 失败
-    抛给调用方展示（记忆是用户显式动作，失败应当可见）。
+    Args:
+        text: 单条记忆内容
+        scope:
+            - "local": <workspace_root>/CLAUDE.local.md（项目本地记忆，不污染公共 Git）
+            - "project": <workspace_root>/CLAUDE.md（项目级共享规范）
+            - "user": ~/.mini-claude/CLAUDE.md（用户全局跨项目习惯）
+        workspace_root: 工作区根路径（None 则取 settings.workspace_root）
+        home_dir: 用户主目录（None 则取 Path.home()）
+
+    Returns:
+        (str_file_path, added_bool)：若条目已存在则不重复追加，返回 (path, False)。
     """
     from ..config.settings import settings
 
+    clean = " ".join((text or "").strip().splitlines()).strip()
+    if not clean:
+        raise ValueError("记忆内容为空")
+    if clean.startswith("- "):
+        clean = clean[2:].strip()
+
+    scope_norm = (scope or "local").strip().lower()
+    if scope_norm not in ("local", "project", "user"):
+        raise ValueError(f"非法记忆作用域 {scope!r}（可选: local / project / user）")
+
+    home = Path(home_dir) if home_dir else Path.home()
     root = Path(workspace_root) if workspace_root else Path(settings.workspace_root)
-    path = root / "CLAUDE.md"
+
+    if scope_norm == "user":
+        path = home / ".mini-claude" / "CLAUDE.md"
+        header = "# User Memory (CLAUDE.md)\n\n<!-- 全局个人偏好记忆：所有项目会话自动加载 -->\n"
+    elif scope_norm == "project":
+        path = root / "CLAUDE.md"
+        header = "# CLAUDE.md\n\n<!-- 项目记忆：本文件每次会话自动加载给 LLM -->\n"
+    else:
+        path = root / "CLAUDE.local.md"
+        header = (
+            "# CLAUDE.local.md\n\n<!-- 项目本地记忆（建议加入 .gitignore）：每次会话自动加载 -->\n"
+        )
+
     if not path.is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "# CLAUDE.md\n\n<!-- 项目记忆：本文件每次会话自动加载给 LLM -->\n",
-            encoding="utf-8",
-        )
-    text = text.strip()
-    if not text:
-        raise ValueError("记忆内容为空")
+        path.write_text(header, encoding="utf-8")
+    else:
+        existing = path.read_text(encoding="utf-8-sig", errors="replace")
+        existing_items = {
+            line.strip()[2:].strip() if line.strip().startswith("- ") else line.strip()
+            for line in existing.splitlines()
+            if line.strip()
+            and not line.strip().startswith("#")
+            and not line.strip().startswith("<!--")
+        }
+        if clean in existing_items:
+            return str(path), False
+
     with open(path, "a", encoding="utf-8") as f:
-        f.write(f"\n- {text}\n")
-    return str(path)
+        f.write(f"\n- {clean}\n")
+    return str(path), True
+
+
+def append_project_memory(text: str, workspace_root=None) -> str:
+    """向项目级 CLAUDE.md 追加一条记忆（/memory add 与 `#` 快速追加共用）。"""
+    path, _ = save_memory_entry(text, scope="project", workspace_root=workspace_root)
+    return path

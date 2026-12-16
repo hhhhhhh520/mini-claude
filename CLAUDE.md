@@ -7,10 +7,10 @@
 **核心特性**:
 - `THINK → ACT → OBSERVE` 精简自然主循环（仅系统/LLM 级故障进 `HANDLE_ERROR → RETRY`，普通工具报错经 `ToolMessage` 自然回流模型自纠，无伪造计划消息与硬编码模板截胡）
 - 支持 Claude/OpenAI/DeepSeek/Gemini/Ollama 及任意 OpenAI 兼容本地端点
-- 28 个注册工具（默认向主模型暴露 16 个高信噪比核心工具 `CORE_LLM_TOOLS` + 动态 `mcp_*` 工具；`EXPOSE_ALL_TOOLS=true` 可展开全量）
+- 29 个注册工具（默认向主模型暴露 17 个高信噪比核心工具 `CORE_LLM_TOOLS` + 动态 `mcp_*` 工具；`EXPOSE_ALL_TOOLS=true` 可展开全量）
 - Hooks（十事件）与权限（四模式 + allow/ask/deny + 命令三级安全联动）都在 `ToolRegistry.execute` 单一裁决点收口
 - 子 Agent 上下文隔离探索/执行（默认 `wait=True` 同步返回结论）+ 文件锁机制
-- SQLite 会话持久化 + REPL 交互 + `/rewind` 对话与代码回退
+- SQLite 会话持久化（`/reset`/`/load`/`/resume` 同步新 thread 状态）+ 双通道持久记忆（`CLAUDE*.md` + `memory_save`）+ `/profile` 画像注入 + `/rewind` 对话与代码回退
 
 ## 安全约束
 
@@ -113,13 +113,13 @@
 ## LangGraph 约束
 
 - `AgentState.messages` 是 `Annotated[List[BaseMessage], add]`（累加语义）：节点**只能返回增量**，返回全量列表会把已有消息再拼一份（用户消息被复制、SystemMessage 错位——2026-09-04 修过一次，见 issues/ISSUE-014）
-- **缩减持久化历史只有一条路：播种新 thread**（`/compact` 的做法）：messages 挂裸 `add`，`aupdate_state` 走同一 reducer 只能拼接；压缩结果写入全新 thread_id 即纯替换，旧线程 checkpoint 链保留，会话切换后 `_rewind_configurable` 必须作废。act 内 `handle_token_budget` 的自动压缩只作用于当次 prompt，**不回写 checkpoint**
+- **缩减或替换持久化历史只有一条路：切换/播种新 thread**（`/compact`、`/reset`、`/load` 的做法）：messages 挂裸 `add`，`aupdate_state` 走同一 reducer 只能拼接；清空或载入会话必须切换全新 `thread_id`（载入时再经 `aupdate_state` 写入新线程），旧线程 checkpoint 链保留，会话切换后 `_rewind_configurable` 必须作废。act 内 `handle_token_budget` 的自动压缩只作用于当次 prompt，**不回写 checkpoint**
 - 摘要/截断产物的近端尾部可能切在 assistant(tool_calls) 与 tool 结果中间——持久化前必须修剪孤儿 tool 结果（`compact_handler._drop_orphan_tool_results`），否则违反下一条线格式红线
 - **Task v2（tools/tasks.py）的 state.tasks 是唯一事实源**：全量替换语义（与 todos 同纪律，不进 turn increment）；工具拿不到 state，act 每轮派发前把 state.tasks 传入 execute_single_tool、变更经 `state_extras["tasks"]` 全量替换回 state；模块级 store 只服务 ask 无 checkpoint 场景，**act 每轮必须用 state.tasks 覆盖 store**（rewind 分叉才不会发散）。task_create/task_update/task_list/task_get 在 execute_single_tool 特化分支处理，不走通用 execute_tool
 - **工具结果一律 `ToolMessage` 回传（role=tool + tool_call_id + status），禁止 HumanMessage 文本**；assistant 历史消息必须携带 tool_calls 不许剥（ISSUE-026：Qwen 类网关按消息形状判定函数调用模式，形状偏离即从第二轮起退化为 `<tool_call>` 正文）。确认挂起标 `status="success"`（挂起不是执行错误）；**批量 `tool_calls` 中途遇确认挂起提前返回时，必须为剩余未执行的 `tool_call_id` 补齐占位 `ToolMessage`**，保持 1:1 配对防网关 400；`todo_write` 在所有项全部 `completed` 收尾时允许 `0` 个 `in_progress`
 - checkpoint 序列化类型必须注册 serde 白名单（`graph.py` JsonPlusSerializer `allowed_msgpack_modules`），CI 已开 `LANGGRAPH_STRICT_MSGPACK=true`——往 state 塞新自定义类型时同步注册，否则 CI 硬失败（ISSUE-027）
 - 系统提示与 skills **不写入** `state["messages"]`：由 `act_node` 在每次 LLM 调用时经 `build_system_messages()` 前置（不进持久化历史、不被摘要/截断吃掉）
-- CLAUDE.md 加载链与 @import（utils/claudemd.py）：用户级 → 项目级 → CLAUDE.local.md；`@path` 引用最多 5 跳防环；**改展开逻辑必须保持两个语义**——总量字符预算全局共享递减、缺失引用原文保留
+- CLAUDE.md 加载链、@import 与 `memory_save`（utils/claudemd.py + tools/memory_tool.py）：用户级 → 项目级 → CLAUDE.local.md；`@path` 引用最多 5 跳防环；**改展开逻辑必须保持两个语义**——总量字符预算全局共享递减、缺失引用原文保留。`memory_save` 归入 `EDIT_TOOLS`（`plan` 只读模式拦截），写入前经 `check_sensitive_input` 阻断 API Key/Token 落盘并按规范化条目幂等去重；`UserProfile`（`_load_user_profile_context`）仅在 `settings.user_profile_path` 磁盘文件存在时注入 `<user_profile>`，避免未初始化环境污染系统提示词
 - 工具错误检测禁止对消息正文做自然语言关键词匹配（会误判正常中文输出、放大注入文本），只认结构化标记——见 `observe._is_tool_error_message`（`Error` 前缀 / 包裹边界 / 固定异常前缀）
 
 ## 问题修复原则（强制）

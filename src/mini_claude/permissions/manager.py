@@ -17,7 +17,7 @@ from .rules import Rule, match_rule, parse_rules, primary_arg
 
 logger = get_logger("mini_claude.permissions.manager")
 
-EDIT_TOOLS = {"write_file", "edit_file", "force_write"}
+EDIT_TOOLS = {"write_file", "edit_file", "force_write", "memory_save"}
 MUTATING_TOOLS = EDIT_TOOLS | {"run_command", "run_background"}
 MCP_PREFIX = "mcp__"
 

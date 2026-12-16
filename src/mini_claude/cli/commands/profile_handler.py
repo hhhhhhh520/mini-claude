@@ -89,9 +89,13 @@ class ProfileCommandHandler(CommandHandler):
         return CommandResult(handled=True)
 
     def _set_model(self, ctx: CommandContext, model: str) -> CommandResult:
-        """Set preferred model."""
+        """Set preferred model and apply immediately if running in a real REPLSession."""
+        from ..repl import REPLSession
+
         ctx.session._profile.preferred_model = model
         ctx.session._save_profile()
+        if isinstance(ctx.session, REPLSession):
+            ctx.session.apply_preferred_model(model)
         return CommandResult(
             handled=True,
             message=f"[green]OK Preferred model set to: {model}[/]",

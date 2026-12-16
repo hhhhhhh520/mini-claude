@@ -146,7 +146,7 @@ class UserProfileManager:
             return self._profile
 
         try:
-            with open(self._profile_path, "r", encoding="utf-8") as f:
+            with open(self._profile_path, "r", encoding="utf-8-sig") as f:
                 self._acquire_file_lock(f)
                 try:
                     data = json.load(f)
@@ -170,7 +170,7 @@ class UserProfileManager:
                 updated_at=datetime.now().isoformat(),
             )
 
-        with open(self._profile_path, "r", encoding="utf-8") as f:
+        with open(self._profile_path, "r", encoding="utf-8-sig") as f:
             self._acquire_file_lock(f)
             try:
                 data = json.load(f)

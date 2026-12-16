@@ -5,25 +5,25 @@
 **迷你版 Claude Code** — 工具调用 + 主从多 Agent 并发，在一个 CLI 里跑完整开发循环。
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/Tests-2351%20collected-brightgreen)](tests/)
-[![Tools](https://img.shields.io/badge/Tools-16%20core%20%2F%2028%20total-orange)](#可用工具28个默认精炼暴露16个核心工具)
+[![Tests](https://img.shields.io/badge/Tests-2354%20collected-brightgreen)](tests/)
+[![Tools](https://img.shields.io/badge/Tools-17%20core%20%2F%2029%20total-orange)](#可用工具29个默认精炼暴露17个核心工具)
 [![Models](https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Ollama-green)](#特性)
 
 </div>
 
 ## 特性
 
-- **工具调用**：默认向主模型暴露 **16 个高信噪比核心编程工具**（总注册 28 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、递归代码检索、命令与后台任务、Web 抓取、任务清单及子 Agent 探索/执行
+- **工具调用**：默认向主模型暴露 **17 个高信噪比核心编程工具**（总注册 29 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、任务清单及子 Agent 探索/执行
 - **主Agent + 子Agent隔离协作**：主Agent保持上下文精炼，可通过 `spawn_agent` 派发子Agent执行代码库探索调研或独立文件修改（默认等待并直接带回结论，`wait=false` 支持后台并发 + `get_result` 收集）
 - **文件锁机制**：支持多Agent安全并行开发同一项目，自动检测冲突
 - **多模型支持**：Claude / OpenAI / Gemini / DeepSeek / Ollama 及任意本地 OpenAI 兼容端点（如 `llama-server`）
 - **混合CLI模式**：REPL交互 + 命令行参数（`--workspace` / `--model` 在 `repl`、`ask`、`ask --full` 统一生效）
 - **分层命令安全 + 权限联动**：硬安全红线（高危破坏、`.env`/`.ssh` 等敏感路径、`python -c`/`node -e`/`find -exec`/禁用模块）在任何模式下均硬拒；Windows/Unix 常用研发命令及安全组合命令（`&&`/`||`/`|`）直接放行；`pip install`、`git push`、重定向等非常规命令自动接入 `PermissionManager` 确认通道（回 `yes` 会话放行）
-- **会话持久化**：SQLite checkpoint + 启动时恢复提示，支持 `/resume` 断点续跑
+- **会话持久化与用户画像**：SQLite checkpoint + 启动时恢复提示，`/save`、`/load`、`/resume` 与 `/reset` 完整同步底层 checkpoint 线程；`/profile` 用户画像（语言、工作流、自定义偏好提示词、默认模型）实时生效并注入系统上下文
 - **工具降级**：连续失败 3 次自动跳过工具，10 分钟后自动恢复
 - **Skills 系统**：从 `~/.mini-claude/skills/` 加载 SKILL.md，支持 `/skill` 调用和自动匹配
 - **任务清单**：`todo_write` 维护会话 todo；Task v2（`task_create/update/list/get`）支持多任务、依赖边（防环）与委派——主代理 `task_update(owner=<agent_id>)` 指派、子代理认领推进（对齐 Claude Code Task 系统）；清单**跨会话落盘**（`<工作区>/.mini-claude/tasks.json`，重启新会话自动接续，resume 以 checkpoint 为准）
-- **项目记忆**：自动加载 `~/.mini-claude/CLAUDE.md`、工作区 `CLAUDE.md` 与 `CLAUDE.local.md` 作为持久约定；支持 `@path` 引用展开（5 跳防环，含代码文件）（`CLAUDE_MD_ENABLED` 可关）
+- **双通道持久记忆**：自动加载 `~/.mini-claude/CLAUDE.md`、工作区 `CLAUDE.md` 与 `CLAUDE.local.md` 作为持久约定（支持 `@path` 引用展开，5 跳防环，`CLAUDE_MD_ENABLED` 可关）；除用户手动 `# <内容>` / `/memory add` 外，模型可通过 `memory_save` 工具主动跨会话沉淀项目规范与避坑经验（含密钥拦截与幂等去重）
 - **MCP 支持**：接入 Model Context Protocol 服务器（stdio + streamable HTTP），远端工具以 `mcp__<server>__<tool>` 动态注册，默认走确认通道；http server 支持 OAuth 2.0 授权码 + PKCE（401 自动触发、token 落盘自动刷新）；resources/prompts 经 `mcp_list_resources`/`mcp_read_resource`/`mcp_list_prompts`/`mcp_get_prompt` 只读访问（对齐 Claude Code 生态）
 - **Hooks**：PreToolUse/PostToolUse/Stop/UserPromptSubmit/Notification/SubagentStop/SessionStart/SessionEnd/PreCompact/SubagentStart 十事件（对齐 Claude Code 事件面），用户自配 shell 命令（stdin JSON / exit 2 阻断 / replacement 替换 / additionalContext 注入），超时强杀
 - **细粒度权限**：default/accept_edits/plan/bypass 四模式（shift+tab 循环）+ allow/ask/deny 规则——支持 Claude Code 的 `Tool(specifier)` 语法：`run_command(git diff:*)` 命令前缀、`edit_file(src/**)` 路径 glob、`web_fetch(domain:x)` 域名（与遗留 `tool:pattern` 并存），deny > ask > allow > 模式默认；plan 模式配 `exit_plan_mode` 审批流（批准即转执行）
@@ -32,7 +32,7 @@
 - **多工作目录**：`/add-dir <目录>` 会话级追加工作根（路径校验对所有已注册根放行，保护路径与穿越检查不放松）
 - **后台任务**：`run_background` 输出落盘，`task_output`/`task_kill` 读取与终止（对齐 BashOutput/KillShell）
 - **模型热切换**：`/model <name>` 会话内即时切换（含子代理），`.env` 默认值不动
-- **测试规模**：2351 个测试用例（实测 `--collect-only` 收集数）
+- **测试规模**：2354 个测试用例（实测 `--collect-only` 收集数）
 
 ## 安装
 
@@ -252,9 +252,9 @@ ANTHROPIC_API_KEY=your-claude-key
 GOOGLE_API_KEY=your-gemini-key
 ```
 
-## 可用工具（28个，默认精炼暴露16个核心工具）
+## 可用工具（29个，默认精炼暴露17个核心工具）
 
-> 主 Agent 默认仅暴露 16 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 28 个工具。
+> 主 Agent 默认仅暴露 17 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 29 个工具。
 
 ### 文件操作与代码检索 (8个)
 | 工具 | 功能 |
@@ -282,6 +282,11 @@ GOOGLE_API_KEY=your-gemini-key
 | `web_search` | Web搜索 |
 | `web_fetch` | 抓取网页正文（含 SSRF 防护） |
 | `weather` | 天气查询 |
+
+### 持久记忆 (1个)
+| 工具 | 功能 |
+|------|------|
+| `memory_save` | 跨会话保存项目约定、避坑经验或用户偏好到 `CLAUDE.local.md` / `CLAUDE.md` / `~/.mini-claude/CLAUDE.md`（内置敏感凭据拦截与重复项跳过） |
 
 ### 任务清单 (5个)
 | 工具 | 功能 |
@@ -325,7 +330,7 @@ mini-claude/
 ├── src/mini_claude/
 │   ├── cli/          # CLI入口 + REPL + 模块化斜杠命令处理器
 │   ├── agent/        # Agent核心（精简 LangGraph 状态机 + 子代理管理）
-│   ├── tools/        # 工具层（28个注册工具，默认暴露16个核心工具）
+│   ├── tools/        # 工具层（29个注册工具，默认暴露17个核心工具）
 │   ├── mcp/          # MCP客户端（stdio + streamable HTTP + OAuth 2.0）
 │   ├── hooks/        # Hooks十事件调度与执行器
 │   ├── permissions/  # 四模式 + Tool(specifier) 细粒度权限裁决
@@ -334,7 +339,7 @@ mini-claude/
 │   ├── config/       # Pydantic分层配置管理
 │   ├── monitoring/   # 指标、健康检查与 OpenTelemetry 追踪
 │   └── utils/        # 安全分级、文件历史回退、文件锁、CLAUDE.md 加载等
-└── tests/            # 测试套件（2351 个用例）
+└── tests/            # 测试套件（2354 个用例）
 ```
 
 ## License
