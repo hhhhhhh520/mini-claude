@@ -25,6 +25,15 @@ class TestWorkspaceOutsideScriptsBlocked:
         ok, reason = validate_command("python3 C:/Windows/Temp/evil-019.py")
         assert ok is False
 
+    def test_windows_drive_script_blocked_on_posix_even_if_isabs_false(self, monkeypatch):
+        """回归测试：POSIX 下 os.path.isabs('C:/...') 为 False，不得误拼进 workspace_root 放行."""
+        monkeypatch.setattr(safety.os, "name", "posix")
+        monkeypatch.setattr(safety.os.path, "isabs", lambda p: str(p).startswith("/"))
+        ok, reason = validate_command("python C:/Windows/Temp/evil-019.py")
+        assert ok is False, f"POSIX 下跨平台盘符脚本必须拦，实测放行：{reason}"
+        level, _ = safety.classify_command_safety("python3 C:/Windows/Temp/evil-019.py")
+        assert level == "blocked"
+
     def test_workspace_inside_allowed(self, tmp_path, monkeypatch):
         monkeypatch.setattr(safety.settings, "workspace_root", str(tmp_path))
         script = os.path.join(str(tmp_path), "ok-019.py")

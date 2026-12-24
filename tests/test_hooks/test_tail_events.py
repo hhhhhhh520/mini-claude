@@ -212,7 +212,7 @@ class TestPreCompactAutoTrigger:
         async def fake_chat(*a, **k):
             return response
 
-        monkeypatch.setattr(_shared.llm_provider, "chat", fake_chat)
+        monkeypatch.setattr(_shared.get_llm_provider(), "chat", fake_chat)
 
         counter = TokenCounter(model="deepseek-chat", strategy=TokenLimitStrategy.SUMMARIZE)
         counter.token_budget = 10  # 强制超预算

@@ -29,6 +29,16 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "e2e: End-to-end tests (real API calls, requires API key)")
 
 
+@pytest.fixture(autouse=True)
+def _reset_global_rate_limiter():
+    """隔离测试间全局 RateLimiter 单例状态，避免上游高频图测试耗尽 'default' 配额波及下游测试。"""
+    from mini_claude.utils.safety import reset_rate_limiter
+
+    reset_rate_limiter()
+    yield
+    reset_rate_limiter()
+
+
 # =============================================================================
 # E2ETestRunner
 # =============================================================================

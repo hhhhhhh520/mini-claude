@@ -71,10 +71,11 @@ async def test_failing_command_still_updates_cwd(tmp_path):
     else:
         r = await tool.execute(f'cd "{missing}"')
     assert not r.startswith("Error")
-    assert "Exit code: 1" in r or "Exit code: 0" in r
+    # Windows cmd / bash 对 cd 失败返回 1，Ubuntu dash（/bin/sh）返回 2；
+    # 退出码保留机制下均应为非零（不得被末尾 cwd 捕获逻辑覆盖成 0）
+    assert "Exit code: " in r and "Exit code: 0" not in r, f"cd 失败应保留非零退出码：{r}"
     assert "__MC_CWD__" not in r
     assert get_session_cwd() is not None, "失败的命令也带回最终 cwd（=原目录）"
-    assert get_session_cwd() is not None, "失败的命令也要带回最终 cwd"
 
 
 @pytest.mark.asyncio

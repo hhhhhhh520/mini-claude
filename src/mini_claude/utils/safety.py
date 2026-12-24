@@ -748,6 +748,48 @@ def _validate_rm_path(path: str) -> Tuple[bool, str]:
     return True, "OK"
 
 
+_WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _validate_python_script_arg(arg: str) -> Tuple[bool, str]:
+    """校验 python/python3 的 .py 脚本路径是否在允许工作区内（跨平台一致）.
+
+    - 纯文件名（如 `python script.py`）保持放行兼容既有契约；
+    - 带目录成分（/、\\、~、盘符、绝对路径）的 .py 必须经工作区边界检查；
+    - POSIX 上 `os.path.isabs("C:/...")` 为 False，若误拼进 workspace_root 会绕过校验，
+      因此在非 Windows 平台遇到 Windows 盘符/UNC 路径直接按工作区外拦截。
+    """
+    if not arg.endswith(".py"):
+        return True, "OK"
+
+    is_win_drive_or_unc = bool(_WIN_DRIVE_PATH_RE.match(arg)) or arg.startswith("\\\\")
+    has_dir_or_abs = (
+        "/" in arg
+        or "\\" in arg
+        or arg.startswith("~")
+        or os.path.isabs(arg)
+        or is_win_drive_or_unc
+    )
+    if not has_dir_or_abs:
+        return True, "OK"
+
+    if is_win_drive_or_unc and os.name != "nt":
+        return False, f"Python script outside workspace: {arg}"
+
+    if os.path.isabs(arg) or arg.startswith("~") or is_win_drive_or_unc:
+        check_target = arg
+    else:
+        from ..tools.bash import get_session_cwd
+
+        base_dir = get_session_cwd() or settings.workspace_root or os.getcwd()
+        check_target = os.path.join(base_dir, arg)
+
+    path_ok, path_reason = validate_path(check_target, require_confirmation=False)
+    if not path_ok:
+        return False, f"Python script outside workspace: {path_reason}"
+    return True, "OK"
+
+
 def validate_command_whitelist(command: str) -> Tuple[bool, str]:
     """Validate command against whitelist (more secure than blacklist).
 
@@ -859,25 +901,14 @@ def validate_command_whitelist(command: str) -> Tuple[bool, str]:
 
     # Step 7.6: Python 脚本路径必须在工作区内（ISSUE-019）。
     # `python evil.py`（纯文件名）放行——旧行为与官方示例能力；
-    # 带目录成分（/、\、~、绝对路径）的 .py 一律工作区校验，区外拒绝。
+    # 带目录成分（/、\、~、绝对路径、跨平台盘符路径）的 .py 一律工作区校验，区外拒绝。
     # bash 工具无交互确认通道，validate_path 用 require_confirmation=False
     # 拿 (False, reason)，与 CONFIRMATION_REQUIRED_PATTERNS 语义对齐。
     if cmd_name in ("python", "python3"):
-        from ..tools.bash import get_session_cwd
-
-        base_dir = get_session_cwd() or settings.workspace_root or os.getcwd()
         for arg in positional_args:
-            if arg.endswith(".py") and (
-                "/" in arg or "\\" in arg or arg.startswith("~") or os.path.isabs(arg)
-            ):
-                check_target = (
-                    arg
-                    if (os.path.isabs(arg) or arg.startswith("~"))
-                    else os.path.join(base_dir, arg)
-                )
-                path_ok, path_reason = validate_path(check_target, require_confirmation=False)
-                if not path_ok:
-                    return False, f"Python script outside workspace: {path_reason}"
+            script_ok, script_err = _validate_python_script_arg(arg)
+            if not script_ok:
+                return False, script_err
 
     # Step 8: Special handling for rm command
     if cmd_name == "rm" and positional_args:
@@ -1166,20 +1197,9 @@ def _check_segment_hard_blocks(segment: str) -> Optional[str]:
         for arg in args:
             if arg.startswith("-"):
                 continue
-            if arg.endswith(".py") and (
-                "/" in arg or "\\" in arg or arg.startswith("~") or os.path.isabs(arg)
-            ):
-                from ..tools.bash import get_session_cwd
-
-                base_dir = get_session_cwd() or settings.workspace_root or os.getcwd()
-                check_target = (
-                    arg
-                    if (os.path.isabs(arg) or arg.startswith("~"))
-                    else os.path.join(base_dir, arg)
-                )
-                ok, path_reason = validate_path(check_target, require_confirmation=False)
-                if not ok:
-                    return f"Python script outside workspace: {path_reason}"
+            script_ok, script_err = _validate_python_script_arg(arg)
+            if not script_ok:
+                return script_err
             break
 
     if cmd_name == "node":
