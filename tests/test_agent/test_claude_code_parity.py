@@ -19,7 +19,6 @@ import asyncio
 import json
 import os
 import subprocess
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -198,12 +197,24 @@ class TestLLMProtocolAndCost:
 class TestConcurrencyAndContextHygiene:
     @pytest.mark.asyncio
     async def test_read_only_tool_batch_runs_in_parallel_preserving_order(self, monkeypatch):
-        """3 个并发安全只读工具各自耗时 0.15s，并行总耗时应显著低于串行 0.45s 且消息顺序严格保持."""
-        started = []
+        """3 个并发安全只读工具必须经 asyncio.gather 真正并发执行（峰值并发=3）且消息顺序严格保持."""
+        active = 0
+        peak_active = 0
+        all_entered = asyncio.Event()
 
         async def slow_execute_tool(name, args):
-            started.append((name, args.get("path")))
-            await asyncio.sleep(0.15)
+            nonlocal active, peak_active
+            active += 1
+            peak_active = max(peak_active, active)
+            if peak_active >= 3:
+                all_entered.set()
+            try:
+                # 串行执行时只会进入 1 个协程，无法触发 all_entered（wait_for 超时但仍能断言 peak_active）
+                await asyncio.wait_for(all_entered.wait(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                active -= 1
             return f"ok:{args.get('path')}"
 
         monkeypatch.setattr("mini_claude.tools.execute_tool", slow_execute_tool)
@@ -217,14 +228,12 @@ class TestConcurrencyAndContextHygiene:
             {"id": "c2", "name": "read_file", "args": {"path": "b.py"}},
             {"id": "c3", "name": "read_file", "args": {"path": "c.py"}},
         ]
-        t0 = time.monotonic()
         msgs, early, ok, _ = await act_mod._execute_tools(tool_calls, degr, metrics, [], span=None)
-        elapsed = time.monotonic() - t0
 
         assert early is None and ok is True
         assert [m.tool_call_id for m in msgs] == ["c1", "c2", "c3"]
         assert [m.content for m in msgs] == ["ok:a.py", "ok:b.py", "ok:c.py"]
-        assert elapsed < 0.38, f"并发只读工具疑似退化为串行执行（耗时 {elapsed:.2f}s）"
+        assert peak_active == 3, f"并发只读工具退化为非满并发执行（峰值并发={peak_active}）"
 
     @pytest.mark.asyncio
     async def test_micro_compact_collapses_old_tool_outputs_before_llm_summary(self):

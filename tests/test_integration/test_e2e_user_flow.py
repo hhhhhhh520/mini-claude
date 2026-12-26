@@ -446,11 +446,13 @@ class TestTokenBudgetManagement:
         token_counter = get_token_counter("deepseek-chat")
         token_counter.strategy = TokenLimitStrategy.SUMMARIZE
 
-        # 10 条消息：中间段 = messages[1:-4] = 5 条，足以被摘要成 1 条
-        messages = [
+        # 带前置 system 的 11 条消息：应保留 system(1) + 摘要(1) + 尾(4) = 6 条
+        messages_with_sys = [{"role": "system", "content": "You are a coding assistant."}] + [
             {"role": "user" if i % 2 == 0 else "assistant", "content": f"Turn {i} " + "x" * 40}
             for i in range(10)
         ]
+        # 无前置 system 的 10 条消息（act_node 实际输入形态）：不把 Turn 0 错当系统消息钉死，应为 摘要(1) + 尾(4) = 5 条
+        messages_no_sys = messages_with_sys[1:]
 
         # Mock LLM for summary
         async def mock_llm(messages, **kwargs):
@@ -464,23 +466,30 @@ class TestTokenBudgetManagement:
                 ]
             }
 
-        # Summarize
+        # 1) 带 system 前缀：system 1 + 摘要 1 + 尾 4 = 6 条
         summarized, summary_text = await token_counter.summarize_messages(
-            messages,
+            messages_with_sys,
             llm_chat_func=mock_llm,
         )
-
-        # Should have summary AND actually reduce the message count
         assert summarized is not None
         assert summary_text is not None, "中间段非空时应生成摘要文本"
-        assert len(summarized) < len(messages), "摘要后消息数量应少于原始消息"
-        # 压缩结果应保留首条与最近 keep_last 条，并把中间段折叠成 1 条摘要
         assert len(summarized) == 1 + 1 + 4, (
-            f"应为 首1 + 摘要1 + 尾4 = 6 条，实际 {len(summarized)}"
+            f"带 system 前缀时应为 system 1 + 摘要 1 + 尾 4 = 6 条，实际 {len(summarized)}"
         )
-        assert any("[历史对话摘要]" in m.get("content", "") for m in summarized), (
-            "压缩结果应包含摘要消息"
+        assert summarized[0]["role"] == "system"
+        assert "[历史对话摘要]" in summarized[1].get("content", "")
+
+        # 2) 无 system 前缀（act_node 压缩阶段形态）：摘要 1 + 尾 4 = 5 条，旧 Turn 0 不被钉在最前
+        summarized_no_sys, summary_text2 = await token_counter.summarize_messages(
+            messages_no_sys,
+            llm_chat_func=mock_llm,
         )
+        assert summary_text2 is not None
+        assert len(summarized_no_sys) == 1 + 4, (
+            f"无 system 前缀时应为 摘要 1 + 尾 4 = 5 条，实际 {len(summarized_no_sys)}"
+        )
+        assert "[历史对话摘要]" in summarized_no_sys[0].get("content", "")
+        assert not any("Turn 0 " in m.get("content", "") for m in summarized_no_sys)
 
 
 # =============================================================================
