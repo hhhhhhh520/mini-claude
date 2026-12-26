@@ -93,8 +93,12 @@ class LLMSettings(BaseSettings):
 
     # LLM output settings
     llm_max_tokens: int = Field(default=16384)  # Max output tokens for LLM calls
-    # 默认仅对主 Agent 暴露 15 个高信噪比核心编程工具（+ MCP 动态工具）；
-    # 设 EXPOSE_ALL_TOOLS=true 可暴露全部 28 个已注册工具（含 weather / 旧版并行等）
+    # Prompt Caching（Anthropic 显式 cache_control + 静态前缀前置优化，显著降低长会话成本与首字延迟）
+    prompt_caching_enabled: bool = Field(default=True)
+    # 是否在终端折叠/淡显模型的 reasoning_content 思考流
+    show_reasoning: bool = Field(default=True)
+    # 默认仅对主 Agent 暴露核心编程工具（+ MCP 动态工具）；
+    # 设 EXPOSE_ALL_TOOLS=true 可暴露全部已注册工具（含 weather / 旧版并行等）
     expose_all_tools: bool = Field(default=False)
 
     @field_validator("max_iterations")

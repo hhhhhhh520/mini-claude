@@ -97,7 +97,15 @@ class HelpCommandHandler(CommandHandler):
 /compact [指令] - Compact conversation history (custom summary focus optional)
 /add-dir [dir] - Add a working directory for this session (no args: list roots)
 /permissions [mode] - View or switch permission mode (shift+tab cycles)
-/hooks - View configured hooks (PreToolUse/PostToolUse/Stop)"""
+/hooks - View configured hooks (PreToolUse/PostToolUse/Stop)
+/diff - Show git/session unified diff
+/undo [all] - Undo last (or all) session file edits
+/init [--force] - Scan repository and generate CLAUDE.md
+/cost - Show token usage, prompt cache hit rate & estimated cost
+/map [path] - Display codebase symbol outline map
+!command - Execute a shell command directly in current session (bypass LLM)
+@path - Fuzzy-complete and attach workspace files or images inline
+# text - Quick-save a memory note into project CLAUDE.md"""
 
         ctx.display.console.print(Panel.fit(help_text, title="Help"))
         return CommandResult(handled=True)

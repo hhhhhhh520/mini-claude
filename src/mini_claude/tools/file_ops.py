@@ -14,7 +14,6 @@ from ..utils.file_lock import file_lock_manager
 from ..utils.safety import (
     PathConfirmationRequired,
     SafetyChecker,
-    truncate_content,
 )
 
 # 搜索工具默认剪枝的高噪音目录（防止阻塞事件循环及污染搜索结果）
@@ -121,6 +120,20 @@ def _diff_preview_reason(
 
     header = "变更预览（unified diff）：" if exists else "变更预览（新建文件）："
     return f"{header}\n```diff\n{text}\n```"
+
+
+def _emit_file_diff(path: str, old_content: Optional[str], new_content: str) -> None:
+    """写/改文件后在主终端展示紧凑彩色 Diff（旁路渲染，子代理静默，失败不阻断写入）。"""
+    if is_subagent_mode():
+        return
+    try:
+        from ..cli.display import display
+
+        show_diff = getattr(display, "show_diff", None)
+        if callable(show_diff):
+            show_diff(path, old_content, new_content)
+    except Exception:
+        pass
 
 
 def _atomic_write(path: str, content: str, newline: Optional[str] = None) -> None:
@@ -267,7 +280,11 @@ class ReadFileTool(BaseTool):
                 lines = lines[: end_line - (start_line or 1) + 1]
 
             content = "".join(lines)
-            return truncate_content(content)
+            from ..utils.file_tracker import record_file_snapshot
+            from ..utils.result_clip import clip_tool_result
+
+            record_file_snapshot(path)
+            return clip_tool_result(content, spill_to_file=True, tool_name=self.name)
 
         except Exception as e:
             return f"Error reading file: {e}"
@@ -366,6 +383,14 @@ class WriteFileTool(BaseTool):
             return f"Error: Conflict detected - {conflict_details}\nUse 'force_write' to overwrite."
 
         try:
+            old_content: Optional[str] = None
+            if os.path.isfile(path):
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as rf:
+                        old_content = rf.read()
+                except OSError:
+                    old_content = None
+
             # Create parent directories if needed
             parent = os.path.dirname(path)
             if parent:
@@ -373,10 +398,16 @@ class WriteFileTool(BaseTool):
 
             _atomic_write(path, content)
 
-            # Update version tracking
+            # Update version tracking & session file snapshot
             await file_lock_manager.update_version(path, agent_id)
+            from ..utils.diagnostics import check_file_diagnostics
+            from ..utils.file_tracker import record_file_snapshot
 
-            return f"Successfully wrote {len(content)} characters to {path}"
+            record_file_snapshot(path)
+            _emit_file_diff(path, old_content, content)
+            diag = check_file_diagnostics(path, content)
+
+            return f"Successfully wrote {len(content)} characters to {path}{diag}"
 
         except Exception as e:
             return f"Error writing file: {e}"
@@ -482,6 +513,14 @@ class EditFileTool(BaseTool):
                 "Use 'force_write' to overwrite if intentional."
             )
 
+        # Stale File Guard：若本会话之前读过此文件、但期间被外部/用户改写，拒绝盲盖并提示重读
+        from ..utils.file_tracker import check_external_modification, record_file_snapshot
+
+        stale_err = check_external_modification(path)
+        if stale_err:
+            await file_lock_manager.release_lock(path, agent_id)
+            return f"Error: {stale_err}"
+
         try:
             # newline="" 保留原文件真实行尾（CRLF vs LF），避免编辑后破坏行尾一致性
             with open(path, "r", encoding="utf-8", newline="") as f:
@@ -532,10 +571,15 @@ class EditFileTool(BaseTool):
 
             _atomic_write(path, new_content, newline="")
 
-            # Update version tracking
+            # Update version tracking & session file snapshot
             await file_lock_manager.update_version(path, agent_id)
+            record_file_snapshot(path)
+            _emit_file_diff(path, content, new_content)
 
-            return f"Successfully edited {path}"
+            from ..utils.diagnostics import check_file_diagnostics
+
+            diag = check_file_diagnostics(path, new_content)
+            return f"Successfully edited {path}{diag}"
 
         except Exception as e:
             return f"Error editing file: {e}"
@@ -687,8 +731,9 @@ class SearchContentTool(BaseTool):
     @property
     def description(self) -> str:
         return (
-            "[PREFERRED] Recursively search file contents by literal text or regex across the "
-            "workspace. Automatically skips .git, node_modules, .venv, __pycache__, and binary files."
+            "[PREFERRED] Recursively search file contents by literal text or regex across a "
+            "directory or a single file path. Automatically skips .git, node_modules, .venv, "
+            "__pycache__, and binary files."
         )
 
     @property
@@ -702,11 +747,11 @@ class SearchContentTool(BaseTool):
                 },
                 "pattern": {
                     "type": "string",
-                    "description": "Optional file glob filter (e.g. '*.py', 'src/**/*.ts'; default: '*')",
+                    "description": "Optional file glob filter when path is a directory (e.g. '*.py', 'src/**/*.ts'; default: '*')",
                 },
                 "path": {
                     "type": "string",
-                    "description": "Base directory to search from (default: workspace root)",
+                    "description": "Directory or single file path to search (default: workspace root)",
                 },
                 "regex": {
                     "type": "boolean",
@@ -749,8 +794,13 @@ class SearchContentTool(BaseTool):
         is_valid, reason = checker.check_path(path)
         if not is_valid:
             return f"Error: {reason}"
-        if not os.path.isdir(path):
-            return f"Error: Directory not found: {path}"
+        is_single_file = os.path.isfile(path)
+        if not is_single_file and not os.path.isdir(path):
+            return f"Error: Path not found: {path}"
+        if is_single_file:
+            ok_read, read_reason = checker.check_file_read(path, require_confirmation=False)
+            if not ok_read:
+                return f"Error: {read_reason}"
 
         flags = 0 if case_sensitive else re.IGNORECASE
         compiled_re: Optional[re.Pattern] = None
@@ -763,8 +813,57 @@ class SearchContentTool(BaseTool):
         needle = query if case_sensitive else query.lower()
         limit = max(1, int(max_results))
 
+        def _scan_one_file(full_path: str, display_path: str, results: List[str]) -> bool:
+            try:
+                size = os.path.getsize(full_path)
+            except OSError:
+                return False
+            if size == 0 or size > 1_000_000:
+                return False
+
+            # 快速二进制嗅探：前 2KB 含空字节则跳过
+            try:
+                with open(full_path, "rb") as bf:
+                    sample = bf.read(2048)
+                if b"\x00" in sample:
+                    return False
+                with open(full_path, "r", encoding="utf-8", errors="replace") as tf:
+                    for line_no, line in enumerate(tf, 1):
+                        match_pos = -1
+                        if compiled_re is not None:
+                            m = compiled_re.search(line)
+                            if m:
+                                match_pos = m.start()
+                        else:
+                            hay = line if case_sensitive else line.lower()
+                            match_pos = hay.find(needle)
+                        if match_pos >= 0:
+                            clean = line.rstrip("\r\n")
+                            if len(clean) > 300:
+                                start = max(0, match_pos - 120)
+                                end = min(len(clean), match_pos + 180)
+                                prefix = "..." if start > 0 else ""
+                                suffix = "..." if end < len(clean) else ""
+                                snippet = f"{prefix}{clean[start:end].strip()}{suffix}"
+                            else:
+                                snippet = clean.strip()
+                            results.append(f"{display_path}:{line_no}: {snippet}")
+                            if len(results) >= limit:
+                                return True
+            except OSError:
+                return False
+            return False
+
         def _search_sync() -> Tuple[List[str], bool]:
             results: List[str] = []
+            if is_single_file:
+                try:
+                    disp = os.path.relpath(path, settings.workspace_root)
+                except ValueError:
+                    disp = os.path.basename(path)
+                truncated = _scan_one_file(path, disp, results)
+                return results, truncated
+
             pat_parts = set((pattern or "*").replace("\\", "/").split("/"))
 
             for root, dirs, files in os.walk(path):
@@ -779,48 +878,12 @@ class SearchContentTool(BaseTool):
                     if not _matches_glob(rel_posix, fname, pattern or "*"):
                         continue
 
-                    try:
-                        size = os.path.getsize(full_path)
-                    except OSError:
-                        continue
-                    if size == 0 or size > 1_000_000:
-                        continue
-
                     ok_read, _ = checker.check_file_read(full_path, require_confirmation=False)
                     if not ok_read:
                         continue
 
-                    # 快速二进制嗅探：前 2KB 含空字节则跳过
-                    try:
-                        with open(full_path, "rb") as bf:
-                            sample = bf.read(2048)
-                        if b"\x00" in sample:
-                            continue
-                        with open(full_path, "r", encoding="utf-8", errors="replace") as tf:
-                            for line_no, line in enumerate(tf, 1):
-                                match_pos = -1
-                                if compiled_re is not None:
-                                    m = compiled_re.search(line)
-                                    if m:
-                                        match_pos = m.start()
-                                else:
-                                    hay = line if case_sensitive else line.lower()
-                                    match_pos = hay.find(needle)
-                                if match_pos >= 0:
-                                    clean = line.rstrip("\r\n")
-                                    if len(clean) > 300:
-                                        start = max(0, match_pos - 120)
-                                        end = min(len(clean), match_pos + 180)
-                                        prefix = "..." if start > 0 else ""
-                                        suffix = "..." if end < len(clean) else ""
-                                        snippet = f"{prefix}{clean[start:end].strip()}{suffix}"
-                                    else:
-                                        snippet = clean.strip()
-                                    results.append(f"{rel_path}:{line_no}: {snippet}")
-                                    if len(results) >= limit:
-                                        return results, True
-                    except OSError:
-                        continue
+                    if _scan_one_file(full_path, rel_path, results):
+                        return results, True
 
             return results, False
 
@@ -944,6 +1007,9 @@ class ForceWriteTool(BaseTool):
             _atomic_write(path, content)
 
             await file_lock_manager.update_version(path, agent_id)
+            from ..utils.file_tracker import record_file_snapshot
+
+            record_file_snapshot(path)
 
             return f"Force wrote {len(content)} characters to {path}"
 

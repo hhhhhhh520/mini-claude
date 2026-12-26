@@ -161,15 +161,17 @@ def create_initial_state(
     thread_id: str = "default",
     is_subagent: bool = False,
     allowed_tools: Optional[List[str]] = None,
+    message_content: Any = None,
 ) -> AgentState:
     """创建初始状态
 
     Args:
-        user_input: 用户输入
+        user_input: 用户输入文本
         history: 历史消息（可选）
         thread_id: 会话ID
         is_subagent: 是否为子代理模式
         allowed_tools: 允许的工具列表
+        message_content: 可选多模态内容块（存在时用作 HumanMessage.content，current_task 仍存纯文本）
 
     Returns:
         初始化的 AgentState
@@ -178,7 +180,9 @@ def create_initial_state(
 
     # 构建消息列表
     messages = list(history) if history else []
-    messages.append(HumanMessage(content=user_input))
+    messages.append(
+        HumanMessage(content=message_content if message_content is not None else user_input)
+    )
 
     return AgentState(
         messages=messages,
@@ -205,7 +209,10 @@ def create_initial_state(
 
 
 def create_turn_increment(
-    user_input: str, thread_id: str = "default", hook_context: str = ""
+    user_input: str,
+    thread_id: str = "default",
+    hook_context: str = "",
+    message_content: Any = None,
 ) -> AgentState:
     """创建**单回合增量**状态（P4-1）。
 
@@ -224,7 +231,9 @@ def create_turn_increment(
     from langchain_core.messages import HumanMessage
 
     return AgentState(
-        messages=[HumanMessage(content=user_input)],
+        messages=[
+            HumanMessage(content=message_content if message_content is not None else user_input)
+        ],
         current_task=user_input,
         iteration=0,
         stop_reason=StopReason.CONTINUE,

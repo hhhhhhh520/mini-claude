@@ -627,8 +627,9 @@ class TestCoreFundamentalsUpgrade:
 
         default_names = {t["name"] for t in get_llm_tools(expose_all=False)}
         assert default_names == set(CORE_LLM_TOOLS)
-        assert len(default_names) == 17
+        assert len(default_names) == 18
         assert "get_result" in default_names
+        assert "repo_map" in default_names
         assert "memory_save" in default_names
         assert "weather" not in default_names
         assert "plan_parallel" not in default_names

@@ -31,12 +31,18 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _reset_global_rate_limiter():
-    """隔离测试间全局 RateLimiter 单例状态，避免上游高频图测试耗尽 'default' 配额波及下游测试。"""
+    """隔离测试间全局 RateLimiter、文件快照表与成本追踪器状态，防跨测试污染。"""
+    from mini_claude.llm.cost import reset_cost_tracker
+    from mini_claude.utils.file_tracker import reset_file_tracker
     from mini_claude.utils.safety import reset_rate_limiter
 
     reset_rate_limiter()
+    reset_file_tracker()
+    reset_cost_tracker()
     yield
     reset_rate_limiter()
+    reset_file_tracker()
+    reset_cost_tracker()
 
 
 # =============================================================================

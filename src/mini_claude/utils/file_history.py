@@ -95,7 +95,48 @@ def restore_since(ts_epoch: float) -> List[Tuple[str, str]]:
 
         # 消费已恢复条目；边界之前的条目保留（仍是对话更早时点的历史）
         _journal[:] = [e for e in _journal if e.ts <= ts_epoch or e.path not in consumed]
+        if consumed:
+            _invalidate_tool_cache()
         return results
+
+
+def _invalidate_tool_cache() -> None:
+    """文件经 /undo 或 /rewind 恢复后失效读工具缓存，避免后续 read_file 读到旧内容。"""
+    try:
+        from ..tools.cache import get_tool_cache
+
+        get_tool_cache().invalidate()
+    except Exception:
+        pass
+
+
+def get_journal_entries() -> List[FileJournalEntry]:
+    """返回当前会话文件变更日志快照（按时间升序）。"""
+    with _lock:
+        return list(_journal)
+
+
+def undo_last() -> Optional[Tuple[str, str]]:
+    """撤销最近一条记录的文件修改并消费该条目；日志为空返回 None。"""
+    with _lock:
+        if not _journal:
+            return None
+        entry = _journal[-1]
+        try:
+            if entry.before_content is None:
+                if os.path.isfile(entry.path):
+                    os.remove(entry.path)
+                action = "deleted"
+            else:
+                with open(entry.path, "w", encoding="utf-8") as f:
+                    f.write(entry.before_content)
+                action = "restored"
+            _journal.pop()
+            _invalidate_tool_cache()
+            return (entry.path, action)
+        except Exception as e:
+            logger.warning("file history undo_last failed: %s: %s", entry.path, e)
+            return (entry.path, f"failed: {type(e).__name__}")
 
 
 def entry_count() -> int:

@@ -28,6 +28,7 @@ from .weather import WeatherTool
 from .todos import TodoWriteTool, validate_todos
 from .memory_tool import MemorySaveTool
 from .plan_mode import ExitPlanModeTool
+from .repo_map_tool import RepoMapTool
 from .tasks import (
     TaskCreateTool,
     TaskUpdateTool,
@@ -85,6 +86,7 @@ CORE_LLM_TOOLS = frozenset(
         "list_dir",
         "search_files",
         "search_content",
+        "repo_map",
         "run_command",
         "run_background",
         "task_output",
@@ -185,8 +187,9 @@ __all__ = [
     "TodoWriteTool",
     "validate_todos",
     "MemorySaveTool",
-    # Plan mode
+    # Plan mode & Repo map
     "ExitPlanModeTool",
+    "RepoMapTool",
     # Tasks (v2)
     "TaskCreateTool",
     "TaskUpdateTool",

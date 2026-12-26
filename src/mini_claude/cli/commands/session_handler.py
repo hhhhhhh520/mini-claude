@@ -271,10 +271,13 @@ class SessionCommandHandler(CommandHandler):
 
     def _reset_session(self, ctx: CommandContext) -> CommandResult:
         """Reset session history and switch to a fresh checkpointer thread."""
+        from ...utils.file_tracker import reset_file_tracker
+
         ctx.messages = []
         ctx.session.summary = None
         ctx.session._rewind_configurable = None
         ctx.thread_id = f"thread_{uuid.uuid4().hex[:10]}"
+        reset_file_tracker()
         return CommandResult(
             handled=True,
             message="[dim]Conversation history cleared.[/]",

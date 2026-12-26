@@ -3,7 +3,7 @@
 import asyncio
 import json
 import time
-from typing import Dict, List
+from typing import Any, Dict, List, Tuple
 
 from ._shared import (
     AgentState,
@@ -328,7 +328,10 @@ async def _call_llm_with_retry(
                 span.set_attribute("model", current_model)
 
             with trace_llm_call(current_model, len(litellm_messages)) as llm_span:
+                from ...llm.cost import extract_usage_dict, get_cost_tracker
+
                 use_streaming = settings.streaming_enabled and not state.get("is_subagent", False)
+                usage_dict = None
 
                 if use_streaming:
                     result = await _streaming_llm_call(
@@ -339,6 +342,7 @@ async def _call_llm_with_retry(
                     )
                     content = result.get("content", "")
                     raw_tool_calls = result.get("tool_calls")
+                    usage_dict = result.get("usage")
                 else:
                     response = await local_provider.chat(
                         messages=litellm_messages,
@@ -349,14 +353,19 @@ async def _call_llm_with_retry(
                     message = response.choices[0].message
                     content = message.content or ""
                     raw_tool_calls = message.tool_calls if hasattr(message, "tool_calls") else None
+                    usage_dict = extract_usage_dict(getattr(response, "usage", None))
 
-                if llm_span and hasattr(response, "usage") and response.usage:
-                    llm_span.set_attribute("llm.prompt_tokens", response.usage.prompt_tokens)
-                    llm_span.set_attribute(
-                        "llm.completion_tokens", response.usage.completion_tokens
-                    )
-                    metrics_collector.record_token_usage(response.usage.prompt_tokens, "input")
-                    metrics_collector.record_token_usage(response.usage.completion_tokens, "output")
+                if usage_dict:
+                    if llm_span:
+                        llm_span.set_attribute("llm.prompt_tokens", usage_dict["prompt_tokens"])
+                        llm_span.set_attribute(
+                            "llm.completion_tokens", usage_dict["completion_tokens"]
+                        )
+                        if usage_dict.get("cached_tokens"):
+                            llm_span.set_attribute("llm.cached_tokens", usage_dict["cached_tokens"])
+                    metrics_collector.record_token_usage(usage_dict["prompt_tokens"], "input")
+                    metrics_collector.record_token_usage(usage_dict["completion_tokens"], "output")
+                    get_cost_tracker().record(current_model, usage_dict)
 
             degr_manager.model.record_success(current_model)
             backoff.reset()
@@ -390,8 +399,9 @@ async def _streaming_llm_call(
     """Make streaming LLM call.
 
     Returns:
-        Dict with 'content' and 'tool_calls' keys
+        Dict with 'content', 'tool_calls', and optional 'usage'/'reasoning_content' keys
     """
+    import inspect
     from ...cli.display import display
 
     def stream_callback(token: str):
@@ -403,16 +413,105 @@ async def _streaming_llm_call(
         elif event_type == "args":
             display.stream_tool_args(data)
 
-    result = await local_provider.chat_stream_with_tools(
-        messages=litellm_messages,
-        tools=litellm_tools if litellm_tools else None,
-        tool_choice="auto",
-        max_tokens=max_tokens,
-        stream_callback=stream_callback,
-        tool_stream_callback=tool_stream_callback,
-    )
+    kwargs: Dict[str, Any] = {
+        "messages": litellm_messages,
+        "tools": litellm_tools if litellm_tools else None,
+        "tool_choice": "auto",
+        "max_tokens": max_tokens,
+        "stream_callback": stream_callback,
+        "tool_stream_callback": tool_stream_callback,
+    }
+
+    reasoning_fn = getattr(display, "stream_reasoning", None)
+    if callable(reasoning_fn) and getattr(settings, "show_reasoning", True):
+        try:
+            sig = inspect.signature(local_provider.chat_stream_with_tools)
+            accepts_reasoning = "reasoning_callback" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_reasoning:
+                kwargs["reasoning_callback"] = reasoning_fn
+        except (TypeError, ValueError):
+            pass
+
+    result = await local_provider.chat_stream_with_tools(**kwargs)
     display.end_stream()
     return result
+
+
+# 只读且无共享写副作用的并发安全工具集合：同轮多调用按批并行执行（asyncio.gather），
+# 写文件/命令/任务/记忆等有状态工具仍严格串行。
+CONCURRENCY_SAFE_TOOLS = frozenset(
+    {
+        "read_file",
+        "list_dir",
+        "search_files",
+        "search_content",
+        "repo_map",
+        "web_search",
+        "web_fetch",
+        "weather",
+        "list_locks",
+        "task_list",
+        "task_get",
+        "list_agents",
+        "parallel_status",
+        "mcp_list_resources",
+        "mcp_read_resource",
+        "mcp_list_prompts",
+        "mcp_get_prompt",
+    }
+)
+
+
+def _partition_tool_batches(tool_calls: List[Dict]) -> List[Tuple[str, List[Tuple[int, Dict]]]]:
+    """将单轮 tool_calls 按顺序切分为并行只读批与串行写批，保持原调用顺序不变。"""
+    batches: List[Tuple[str, List[Tuple[int, Dict]]]] = []
+    idx = 0
+    total = len(tool_calls)
+    while idx < total:
+        tc = tool_calls[idx]
+        if tc.get("name") in CONCURRENCY_SAFE_TOOLS:
+            run: List[Tuple[int, Dict]] = []
+            while idx < total and tool_calls[idx].get("name") in CONCURRENCY_SAFE_TOOLS:
+                run.append((idx, tool_calls[idx]))
+                idx += 1
+            mode = "parallel" if len(run) > 1 else "sequential"
+            batches.append((mode, run))
+        else:
+            batches.append(("sequential", [(idx, tc)]))
+            idx += 1
+    return batches
+
+
+def _normalize_tool_args(tool_name: str, tool_args: Any) -> Dict:
+    if isinstance(tool_args, str):
+        try:
+            return json.loads(tool_args)
+        except json.JSONDecodeError as e:
+            logger.warning(
+                "Failed to parse tool args in execute loop", tool_name=tool_name, error=str(e)
+            )
+            return {
+                "_parse_error": f"JSON 解析失败: {str(e)}",
+                "_raw_args": tool_args[:500],
+            }
+    return tool_args if isinstance(tool_args, dict) else {}
+
+
+def _pad_remaining_tool_calls(new_messages: List, remaining_calls: List[Dict]) -> None:
+    """批量中途挂起时，为剩余未执行的 tool_call_id 补齐占位 ToolMessage（防网关 400）。"""
+    from langchain_core.messages import ToolMessage
+
+    for remaining_tc in remaining_calls:
+        new_messages.append(
+            ToolMessage(
+                content="因前序工具等待确认或中断，本次调用已暂缓，待确认后可重新执行。",
+                name=remaining_tc.get("name", ""),
+                tool_call_id=remaining_tc.get("id", ""),
+                status="success",
+            )
+        )
 
 
 async def _execute_tools(
@@ -425,25 +524,7 @@ async def _execute_tools(
     step_index: int = 0,
     tasks: List[Dict] = None,
 ) -> tuple:
-    """Execute tool calls.
-
-    Args:
-        tool_calls: List of tool calls to execute
-        degr_manager: Degradation manager
-        metrics_collector: Metrics collector
-        new_messages: List to append result messages to
-        span: Tracing span
-        execution_plan: Current execution plan (for progress display)
-        step_index: Current step index (for progress display)
-        tasks: state.tasks 基线（Task v2 工具的变更起点；轮内有变更时
-            current_tasks 就地推进，后续调用看到前序变更）
-
-    Returns:
-        Tuple of (updated_messages, early_return_dict or None, step_success, state_extras)
-        state_extras: 工具执行产生的非消息状态增量（如 todo_write 的全量清单、
-        task_* 的变更后清单），由 act_node 合并进返回值。
-        工具本身拿不到 state，这是既有架构的写入通道。
-    """
+    """Execute tool calls (parallel batches for contiguous read-only calls, sequential otherwise)."""
     from ...tools.todos import validate_todos
     from ...cli.display import display
 
@@ -451,89 +532,105 @@ async def _execute_tools(
     state_extras: Dict = {}
     current_tasks = list(tasks or [])
 
-    for i, tool_call in enumerate(tool_calls):
-        tool_name = tool_call["name"]
-        tool_args = tool_call["args"]
-
-        if isinstance(tool_args, str):
-            try:
-                tool_args = json.loads(tool_args)
-            except json.JSONDecodeError as e:
-                logger.warning(
-                    "Failed to parse tool args in execute loop", tool_name=tool_name, error=str(e)
-                )
-                tool_args = {
-                    "_parse_error": f"JSON 解析失败: {str(e)}",
-                    "_raw_args": tool_args[:500],
-                }
-
-        logger.debug("Executing tool", index=i + 1, total=len(tool_calls), tool_name=tool_name)
-
-        # Display plan progress if available
-        if execution_plan and i == 0:
+    for mode, batch in _partition_tool_batches(tool_calls):
+        if execution_plan and batch[0][0] == 0:
             progress_msg = _get_plan_progress_message(execution_plan, step_index)
             if progress_msg:
                 display.show_info(progress_msg)
 
-        new_messages, state_update = await execute_single_tool(
-            tool_name,
-            tool_args,
-            degr_manager,
-            metrics_collector,
-            trace_tool_call,
-            new_messages,
-            tool_call_id=tool_call.get("id", ""),
-            tasks=current_tasks,
-            state_extras=state_extras,
-        )
+        if mode == "parallel":
+            logger.debug("Executing read-only tool batch in parallel", count=len(batch))
 
-        # task_*：清单变更进 state_extras 后，轮内基线就地推进 +
-        # 当场渲染（与 todo_write 的 show_todos 同款）
-        if "tasks" in state_extras:
-            current_tasks = state_extras["tasks"]
-            display.show_tasks(current_tasks)
-
-        # todo_write：清单校验通过时全量替换进 state，并当场渲染给用户。
-        # 校验失败时工具已返回 Error 文本回流给 LLM 自纠，state 不动。
-        if (
-            tool_name == "todo_write"
-            and isinstance(tool_args, dict)
-            and not tool_args.get("_parse_error")
-        ):
-            todos = tool_args.get("todos")
-            if validate_todos(todos) == []:
-                state_extras["todos"] = todos
-                display.show_todos(todos)
-
-        # Display tool result to user so they can see what happened
-        if new_messages:
-            last_msg = new_messages[-1]
-            content = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
-            if content and not state_update:
-                display.show_tool_result(str(content)[:500])
-
-        # Check if tool execution failed
-        if state_update and state_update.get("stop_reason") == StopReason.ERROR:
-            step_success = False
-
-        if state_update:
-            # 批量 tool_calls 中途挂起（如等待确认）时，必须为剩余未执行的
-            # tool_call_id 补齐占位 ToolMessage，保持 assistant.tool_calls 与
-            # role=tool 消息严格 1:1 配对，防止下一轮续跑触发网关 400 协议报错。
-            from langchain_core.messages import ToolMessage
-
-            for remaining_tc in tool_calls[i + 1 :]:
-                new_messages.append(
-                    ToolMessage(
-                        content="因前序工具等待确认或中断，本次调用已暂缓，待确认后可重新执行。",
-                        name=remaining_tc.get("name", ""),
-                        tool_call_id=remaining_tc.get("id", ""),
-                        status="success",
-                    )
+            async def _run_ro(tc_idx: int, tc: Dict):
+                t_name = tc["name"]
+                t_args = _normalize_tool_args(t_name, tc["args"])
+                local_msgs: List = []
+                _, st_upd = await execute_single_tool(
+                    t_name,
+                    t_args,
+                    degr_manager,
+                    metrics_collector,
+                    trace_tool_call,
+                    local_msgs,
+                    tool_call_id=tc.get("id", ""),
+                    tasks=current_tasks,
+                    state_extras=None,
                 )
-            # 提前返回（确认/错误）也要带上已产生的状态增量，不丢已完成的 todo 提交
-            if state_extras:
-                state_update = {**state_extras, **state_update}
-            return new_messages, state_update, step_success, state_extras
+                return tc_idx, tc, local_msgs, st_upd
+
+            results = await asyncio.gather(*(_run_ro(i, tc) for i, tc in batch))
+            first_early = None
+            for _, tc, local_msgs, st_upd in results:
+                new_messages.extend(local_msgs)
+                if local_msgs and not st_upd:
+                    last_msg = local_msgs[-1]
+                    content = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
+                    if content:
+                        display.show_tool_result(str(content)[:500])
+                if st_upd:
+                    if st_upd.get("stop_reason") == StopReason.ERROR:
+                        step_success = False
+                    if first_early is None:
+                        first_early = st_upd
+
+            if first_early is not None:
+                last_done_idx = batch[-1][0]
+                _pad_remaining_tool_calls(new_messages, tool_calls[last_done_idx + 1 :])
+                if state_extras:
+                    first_early = {**state_extras, **first_early}
+                return new_messages, first_early, step_success, state_extras
+            continue
+
+        # Sequential execution for single calls and mutating/stateful tools
+        for i, tool_call in batch:
+            tool_name = tool_call["name"]
+            tool_args = _normalize_tool_args(tool_name, tool_call["args"])
+
+            logger.debug("Executing tool", index=i + 1, total=len(tool_calls), tool_name=tool_name)
+
+            new_messages, state_update = await execute_single_tool(
+                tool_name,
+                tool_args,
+                degr_manager,
+                metrics_collector,
+                trace_tool_call,
+                new_messages,
+                tool_call_id=tool_call.get("id", ""),
+                tasks=current_tasks,
+                state_extras=state_extras,
+            )
+
+            # task_*：清单变更进 state_extras 后，轮内基线就地推进 + 当场渲染
+            if "tasks" in state_extras:
+                current_tasks = state_extras["tasks"]
+                display.show_tasks(current_tasks)
+
+            # todo_write：清单校验通过时全量替换进 state，并当场渲染给用户
+            if (
+                tool_name == "todo_write"
+                and isinstance(tool_args, dict)
+                and not tool_args.get("_parse_error")
+            ):
+                todos = tool_args.get("todos")
+                if validate_todos(todos) == []:
+                    state_extras["todos"] = todos
+                    display.show_todos(todos)
+
+            # Display tool result to user so they can see what happened
+            if new_messages:
+                last_msg = new_messages[-1]
+                content = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
+                if content and not state_update:
+                    display.show_tool_result(str(content)[:500])
+
+            # Check if tool execution failed
+            if state_update and state_update.get("stop_reason") == StopReason.ERROR:
+                step_success = False
+
+            if state_update:
+                _pad_remaining_tool_calls(new_messages, tool_calls[i + 1 :])
+                if state_extras:
+                    state_update = {**state_extras, **state_update}
+                return new_messages, state_update, step_success, state_extras
 
     return new_messages, None, step_success, state_extras

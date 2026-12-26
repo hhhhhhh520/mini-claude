@@ -88,12 +88,186 @@ def init_logging():
     init_logging_from_settings()
 
 
-@click.group(invoke_without_command=True)
+def _has_pipe_data_available(fd: int, wait_ms: int = 30) -> bool:
+    """非阻塞探测管道 fd 是否有可读数据（防止在子进程/CI 空闲继承管道上无限阻塞）。"""
+    import os
+    import stat
+    import time
+
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return True
+    if stat.S_ISREG(mode):
+        return True
+
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(fd)
+            avail = ctypes.c_ulong(0)
+            peek = ctypes.windll.kernel32.PeekNamedPipe
+            # 最多等待 wait_ms 让上游管道写出首批字节
+            deadline = time.monotonic() + (wait_ms / 1000.0)
+            while True:
+                ok = peek(
+                    ctypes.c_void_p(handle),
+                    None,
+                    0,
+                    None,
+                    ctypes.byref(avail),
+                    None,
+                )
+                if not ok:
+                    return False  # 管道已断开或非命名管道
+                if avail.value > 0:
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.005)
+        except Exception:
+            return False
+    else:
+        try:
+            import select
+
+            ready, _, _ = select.select([fd], [], [], wait_ms / 1000.0)
+            return bool(ready)
+        except Exception:
+            return False
+
+
+def _read_piped_stdin(has_prompt: bool = False) -> str:
+    """安全读取管道传入的 stdin 内容；交互终端或空闲继承管道返回空串，绝不死等。"""
+    import io
+    import sys
+
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        if has_prompt:
+            try:
+                fd = sys.stdin.fileno()
+            except (AttributeError, io.UnsupportedOperation, OSError):
+                # 内存流（如 Click CliRunner 的 StringIO/BytesIO）可直接非阻塞读
+                data = sys.stdin.read()
+                return data.strip() if isinstance(data, str) else ""
+            if not _has_pipe_data_available(fd):
+                return ""
+        data = sys.stdin.read()
+        return data.strip() if isinstance(data, str) else ""
+    except Exception:
+        return ""
+
+
+def _apply_permission_mode_option(mode_str: Optional[str]) -> None:
+    """应用 CLI 启动参数指定的权限模式（default/accept_edits/plan/bypass）。"""
+    if not mode_str:
+        return
+    from ..permissions.manager import get_permission_manager
+    from ..permissions.mode import PermissionMode
+
+    try:
+        pm_mode = PermissionMode(mode_str.strip().lower())
+    except ValueError as e:
+        raise click.BadParameter(
+            f"无效权限模式 {mode_str!r}（可选：default / accept_edits / plan / bypass）"
+        ) from e
+    get_permission_manager().set_mode(pm_mode)
+
+
+def _find_latest_checkpoint_thread(db_path: str) -> Optional[str]:
+    """查找 SQLite checkpoints 表中最近活跃的 thread_id（供 -c / --continue 续跑）。"""
+    import os
+    import sqlite3
+
+    if not db_path or not os.path.isfile(db_path):
+        return None
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            cur = conn.execute("SELECT thread_id FROM checkpoints ORDER BY rowid DESC LIMIT 1")
+            row = cur.fetchone()
+            return str(row[0]) if row and row[0] else None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+class _MiniClaudeGroup(click.Group):
+    """支持 `mini-claude -p [选项...] "prompt"` 任意参数顺序的顶层命令组（对齐 `claude -p`）。"""
+
+    def resolve_command(self, ctx, args):
+        if args and args[0] in self.commands:
+            return super().resolve_command(ctx, args)
+        if args and ctx.params.get("print_mode"):
+            # 将 `-p` 后余下的位置词合并为 prompt，交给 `ask --full`
+            return "ask", self.commands["ask"], ["--full", " ".join(args)]
+        return super().resolve_command(ctx, args)
+
+
+@click.group(cls=_MiniClaudeGroup, invoke_without_command=True)
 @click.option("--model", "-m", default=None, help="Model to use")
 @click.option("--workspace", "-w", default=None, help="Workspace directory")
 @click.option("--debug", is_flag=True, help="Enable debug mode")
+@click.option(
+    "--print",
+    "-p",
+    "print_mode",
+    is_flag=True,
+    help="Non-interactive full-agent print mode (like `claude -p`); accepts prompt or piped stdin",
+)
+@click.option(
+    "--continue",
+    "-c",
+    "continue_last",
+    is_flag=True,
+    help="Auto-continue the most recent REPL session without prompting",
+)
+@click.option(
+    "--resume",
+    "-r",
+    "resume_thread",
+    default=None,
+    help="Resume a specific REPL session thread_id",
+)
+@click.option(
+    "--permission-mode",
+    type=click.Choice(["default", "accept_edits", "plan", "bypass"], case_sensitive=False),
+    default=None,
+    help="Initial permission mode",
+)
+@click.option("--max-turns", type=int, default=None, help="Maximum agent iterations/tool rounds")
+@click.option(
+    "--output-format",
+    type=click.Choice(["text", "json", "stream-json"], case_sensitive=False),
+    default="text",
+    help="Output format for headless -p/ask mode (text, json, stream-json)",
+)
+@click.option(
+    "--image",
+    "-i",
+    "images",
+    multiple=True,
+    help="Attach local image file(s) for multimodal prompts",
+)
 @click.pass_context
-def main(ctx, model: Optional[str], workspace: str, debug: bool):
+def main(
+    ctx,
+    model: Optional[str],
+    workspace: str,
+    debug: bool,
+    print_mode: bool,
+    continue_last: bool,
+    resume_thread: Optional[str],
+    permission_mode: Optional[str],
+    max_turns: Optional[int],
+    output_format: str,
+    images: tuple,
+):
     """Mini Claude Code - A multi-agent CLI assistant."""
     load_environment()
     _suppress_third_party_stdout_noise()
@@ -104,14 +278,40 @@ def main(ctx, model: Optional[str], workspace: str, debug: bool):
 
         settings.log_level = "DEBUG"
     init_logging()
+    _apply_permission_mode_option(permission_mode)
+    if max_turns is not None and max_turns > 0:
+        from mini_claude.config.settings import settings as _s
+
+        _s.max_iterations = min(max_turns, 100)
+        _s.ask_max_tool_rounds = max_turns
+
     ctx.ensure_object(dict)
     ctx.obj["model"] = model
     ctx.obj["workspace"] = workspace
     ctx.obj["debug"] = debug
+    ctx.obj["continue_last"] = continue_last
+    ctx.obj["resume_thread"] = resume_thread
+    ctx.obj["permission_mode"] = permission_mode
+    ctx.obj["max_turns"] = max_turns
+    ctx.obj["output_format"] = (output_format or "text").lower()
+    ctx.obj["images"] = list(images or ())
 
-    # If no subcommand, enter REPL mode
+    # If no subcommand: -p/--print goes headless full-agent mode (stdin-only); otherwise enter REPL
     if ctx.invoked_subcommand is None:
-        ctx.invoke(repl)
+        if print_mode:
+            ctx.invoke(
+                ask,
+                prompt="",
+                model=model,
+                output_json=(ctx.obj["output_format"] == "json"),
+                output_format=ctx.obj["output_format"],
+                full=True,
+                max_turns=max_turns,
+                permission_mode=permission_mode,
+                images=images,
+            )
+        else:
+            ctx.invoke(repl)
 
 
 @main.command()
@@ -133,13 +333,22 @@ def repl(ctx):
         settings.default_model = selected_model
         _shared.rebuild_llm_provider(selected_model)
 
+    continue_last = bool((ctx.obj or {}).get("continue_last"))
+    resume_thread = (ctx.obj or {}).get("resume_thread")
+    initial_thread = resume_thread
+    if continue_last and not initial_thread:
+        initial_thread = _find_latest_checkpoint_thread(settings.session_db_path)
+
     # Show workspace & model info
     display.console.print(
         f"[dim]Workspace: {settings.workspace_root} | Model: {settings.default_model}[/]"
     )
 
     # Start REPL session
-    session = REPLSession()
+    session = REPLSession(
+        auto_continue=bool(continue_last or resume_thread),
+        initial_thread_id=initial_thread,
+    )
     session.initialize()
 
     try:
@@ -149,27 +358,58 @@ def repl(ctx):
 
 
 @main.command()
-@click.argument("prompt")
+@click.argument("prompt", required=False, default="")
 @click.option("--model", "-m", default=None, help="Model to use")
 @click.option("--json", "output_json", is_flag=True, help="Output as JSON")
+@click.option(
+    "--output-format",
+    type=click.Choice(["text", "json", "stream-json"], case_sensitive=False),
+    default=None,
+    help="Output format (text, json, stream-json)",
+)
 @click.option(
     "--full",
     is_flag=True,
     help="走完整 LangGraph 主循环（多步工具/错误恢复/子Agent，慢但能多轮）；默认只做快捷两步问答，多步任务请加 --full。",
 )
+@click.option("--max-turns", type=int, default=None, help="Maximum agent iterations/tool rounds")
+@click.option(
+    "--permission-mode",
+    type=click.Choice(["default", "accept_edits", "plan", "bypass"], case_sensitive=False),
+    default=None,
+    help="Permission mode for this run",
+)
+@click.option(
+    "--image",
+    "-i",
+    "images",
+    multiple=True,
+    help="Attach local image file(s) for multimodal prompt",
+)
 @click.pass_context
-def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
-    """Execute a single prompt and exit.
+def ask(
+    ctx,
+    prompt: str,
+    model: Optional[str],
+    output_json: bool,
+    output_format: Optional[str],
+    full: bool,
+    max_turns: Optional[int],
+    permission_mode: Optional[str],
+    images: tuple,
+):
+    """Execute a single prompt (or piped stdin) and exit.
 
-    默认是快捷两步（问答+一批工具+汇总），便宜快速，读写单个文件够用；
-    多步任务（改代码、跨文件、需恢复）请加 --full 走完整主循环，
-    REPL 则是完整主循环的多轮交互版。
+    默认是快捷多轮工具问答；加 --full（或使用顶层 -p）走完整主循环，
+    支持 stdin 管道输入（如 `git diff | mini-claude -p "review"`）。
     """
     import json
     import traceback
-    from ..llm.provider import convert_tools_to_litellm
+    from ..llm.cost import extract_usage_dict, get_cost_tracker
+    from ..llm.provider import build_multimodal_user_content, convert_tools_to_litellm
     from ..tools import get_llm_tools
     from ..utils.logger import get_logger
+    from .completer import expand_file_mentions
 
     logger = get_logger(__name__)
     debug = bool((ctx.obj or {}).get("debug"))
@@ -178,6 +418,21 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
 
     from mini_claude.config.settings import settings as _ask_settings
     import os as _os
+
+    effective_format = (
+        output_format
+        or ("json" if output_json else None)
+        or (ctx.obj or {}).get("output_format")
+        or "text"
+    ).lower()
+    is_json_mode = output_json or effective_format == "json"
+    is_stream_json = effective_format == "stream-json"
+    quiet_visuals = is_json_mode or is_stream_json
+
+    _apply_permission_mode_option(permission_mode)
+    if max_turns is not None and max_turns > 0:
+        _ask_settings.max_iterations = min(max_turns, 100)
+        _ask_settings.ask_max_tool_rounds = max_turns
 
     # --workspace 与 --model 对 ask（含 --full）统一生效
     _ask_workspace = (ctx.obj or {}).get("workspace")
@@ -192,7 +447,55 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
 
             _shared.rebuild_llm_provider(effective_model)
 
-    if not output_json:
+    # 读取管道 stdin 并与位置 prompt 合并（已传 prompt 时非阻塞探测管道防子进程挂死）
+    prompt_text = (prompt or "").strip()
+    piped_stdin = _read_piped_stdin(has_prompt=bool(prompt_text))
+    if piped_stdin and prompt_text:
+        combined_prompt = f"{prompt_text}\n\n<stdin>\n{piped_stdin}\n</stdin>"
+    elif piped_stdin:
+        combined_prompt = piped_stdin
+    else:
+        combined_prompt = prompt_text
+
+    if not combined_prompt:
+        msg = "Error: 请提供 prompt 参数或通过 stdin 管道传入内容。"
+        if is_json_mode or is_stream_json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            display.show_error(msg)
+        raise SystemExit(2)
+
+    # 展开 @文件 / @图片 引用并合并显式 --image 参数
+    expanded_prompt, _, mention_images = expand_file_mentions(
+        combined_prompt, _ask_settings.workspace_root
+    )
+    all_images = list(images or ()) + [
+        img for img in ((ctx.obj or {}).get("images") or ()) if img not in (images or ())
+    ]
+    for img in mention_images:
+        if img not in all_images:
+            all_images.append(img)
+    user_msg_content = (
+        build_multimodal_user_content(expanded_prompt, all_images)
+        if all_images
+        else expanded_prompt
+    )
+    prompt = expanded_prompt
+
+    if is_stream_json:
+        print(
+            json.dumps(
+                {
+                    "type": "init",
+                    "workspace": _ask_settings.workspace_root,
+                    "model": _ask_settings.default_model,
+                    "mode": "full" if full else "ask",
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    elif not quiet_visuals:
         display.console.print(f"[dim]Workspace: {_ask_settings.workspace_root}[/]")
 
     def _error_payload(e: Exception) -> dict:
@@ -230,7 +533,7 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
         )
 
         if get_background_process_count() > 0:
-            if not output_json:
+            if not quiet_visuals:
                 display.console.print("[dim]清理后台进程...[/]")
             await cleanup_all_background_processes()
         # 共享 httpx client（web 工具）连接收口——与后台进程/checkpoint 同级纪律
@@ -244,19 +547,21 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
         from ..agent.graph import build_agent_graph_no_checkpoint
         from ..agent.state import create_initial_state
 
-        if not output_json:
+        if not quiet_visuals:
             display.user_message(prompt)
             display._streamed = False
             display._last_streamed_text = ""
             display.show_thinking()
 
         # MCP 自动连接（P2）：配置了 mcp.json 就连接，单命令模式也能用远端工具；
-        # 失败只提示不阻断。--json 下提示必须走 stderr（stdout 只留最终 JSON 一行）
+        # 失败只提示不阻断。--json / stream-json 下提示必须走 stderr
         try:
             from ..mcp.manager import auto_connect_on_startup
 
             _out = (
-                contextlib.redirect_stdout(_sys.stderr) if output_json else contextlib.nullcontext()
+                contextlib.redirect_stdout(_sys.stderr)
+                if quiet_visuals
+                else contextlib.nullcontext()
             )
             with _out:
                 connected, errors = await auto_connect_on_startup()
@@ -265,28 +570,65 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                 if connected:
                     display.console.print(f"[dim]MCP 已连接: {', '.join(connected)}[/]")
         except Exception as e:
-            display.show_error(f"MCP 自动连接失败：{e}")
+            if quiet_visuals:
+                with contextlib.redirect_stdout(_sys.stderr):
+                    display.show_error(f"MCP 自动连接失败：{e}")
+            else:
+                display.show_error(f"MCP 自动连接失败：{e}")
 
         graph = build_agent_graph_no_checkpoint()
+        old_quiet = getattr(display, "_quiet", False)
+        display._quiet = quiet_visuals
         try:
-            # --json 下图节点里的 display（工具调用/流式）会直打 stdout，
-            # 把整段图执行重定向到 stderr，stdout 只留最后的 JSON 一行。
-            if output_json:
+            init_state = create_initial_state(
+                prompt,
+                [],
+                message_content=user_msg_content if all_images else None,
+            )
+            # --json / stream-json 下图节点里的 display 直打 stdout，整段重定向到 stderr
+            if quiet_visuals:
                 with contextlib.redirect_stdout(_sys.stderr):
                     result = await graph.ainvoke(
-                        create_initial_state(prompt, []),
-                        {"recursion_limit": 50},
+                        init_state,
+                        {"recursion_limit": max(50, _ask_settings.max_iterations * 4)},
                     )
             else:
                 result = await graph.ainvoke(
-                    create_initial_state(prompt, []),
-                    {"recursion_limit": 50},
+                    init_state,
+                    {"recursion_limit": max(50, _ask_settings.max_iterations * 4)},
                 )
+            from langchain_core.messages import ToolMessage as _ToolMessage
+
+            from ..agent.state import StopReason as _StopReason
+
             messages = result.get("messages", [])
             last = messages[-1] if messages else None
-            result_text = getattr(last, "content", "") if last is not None else ""
-            result_text = result_text or ""
-            if not output_json:
+            if isinstance(last, _ToolMessage):
+                # 迭代上限恰好落在工具执行后：向前找最近一条有文本的助手回复，避免把原始工具日志冒充助手回复
+                result_text = ""
+                for msg in reversed(messages):
+                    if isinstance(msg, _ToolMessage):
+                        continue
+                    txt = (getattr(msg, "content", "") or "").strip()
+                    if txt and getattr(msg, "type", "ai") != "human":
+                        result_text = txt
+                        break
+                stop_note = (
+                    f"（已达到最大轮数上限 {_ask_settings.max_iterations}，执行提前结束；"
+                    "可增大 --max-turns 后继续）"
+                )
+                result_text = f"{result_text}\n\n{stop_note}" if result_text else stop_note
+            else:
+                result_text = (getattr(last, "content", "") if last is not None else "") or ""
+                if (
+                    result.get("stop_reason") == _StopReason.MAX_ITERATIONS
+                    and "最大轮数" not in result_text
+                ):
+                    result_text = (
+                        f"{result_text}\n\n"
+                        f"（已达到最大轮数上限 {_ask_settings.max_iterations}，执行已停止）"
+                    ).strip()
+            if not quiet_visuals:
                 last_streamed = getattr(display, "_last_streamed_text", "")
                 already_streamed_final = (
                     display._streamed
@@ -300,12 +642,15 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
             logger.error(f"ask --full failed: {e}", exc_info=debug)
             if debug:
                 traceback.print_exc()
-            if output_json:
+            if is_stream_json:
+                print(json.dumps({"type": "error", **_error_payload(e)}, ensure_ascii=False))
+            elif is_json_mode:
                 print(json.dumps(_error_payload(e), ensure_ascii=False))
             else:
                 _show_error(e)
             raise SystemExit(1)
         finally:
+            display._quiet = old_quiet
             # SessionEnd hook：ask 会话收尾（资源清理前触发）
             try:
                 from ..hooks.dispatcher import get_hook_dispatcher
@@ -345,16 +690,16 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
             logger.debug("user prompt submit hook failed", error=str(up_err))
             up_blocked, up_reason, up_context = False, "", ""
         if up_blocked:
-            # 直接打印而非 _show_error：hook 拦截不是模型故障，
-            # _show_error 会附带误导性的"模型调用失败"下一步提示
             err = f"输入被 UserPromptSubmit hook 拦截：{up_reason}"
-            if output_json:
+            if is_stream_json:
+                print(json.dumps({"type": "error", "error": err}, ensure_ascii=False))
+            elif is_json_mode:
                 print(json.dumps({"error": err}, ensure_ascii=False))
             else:
                 print(f"Error: {err}")
             raise SystemExit(1)
 
-        if not output_json:
+        if not quiet_visuals:
             display.user_message(prompt)
             display._streamed = False
             display._last_streamed_text = ""
@@ -364,14 +709,9 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
         tools = get_llm_tools()
         litellm_tools = convert_tools_to_litellm(tools)
 
-        # 系统提示 + CLAUDE.md + skills + <env> 环境块：与 REPL 图路径同源
-        # （build_system_messages）。此前 ask 模式裸奔无系统提示，模型连工作区
-        # 路径/OS 都不知道——实测 10 轮预算全部烧在路径与命令试错上。
-        # 注意：必须从 llm.prompts 导入——agent.nodes._shared 有导入期
-        # LLMProvider 单例副作用，在测试打补丁窗口内导入会污染全局单例。
         from ..llm.prompts import build_system_messages
 
-        messages = build_system_messages() + [{"role": "user", "content": prompt}]
+        messages = build_system_messages() + [{"role": "user", "content": user_msg_content}]
         hook_context = "\n\n".join(part for part in (start_context, up_context) if part)
         if hook_context:
             messages.insert(
@@ -382,12 +722,10 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                 },
             )
 
+        old_quiet = getattr(display, "_quiet", False)
+        display._quiet = quiet_visuals
         try:
-            # ISSUE-026：完整函数调用循环——assistant 消息原样携带 tool_calls、
-            # 工具结果以 role=tool + tool_call_id 回传、后续调用继续带 tools。
-            # 旧实现剥 tool_calls + user 文本回传，Qwen 类网关第二轮起丢失
-            # 函数调用状态，把 <tool_call> 原生文本当正文输出。
-            max_tool_rounds = settings.ask_max_tool_rounds
+            max_tool_rounds = _ask_settings.ask_max_tool_rounds
             rounds = 0
             result_text = ""
             while True:
@@ -396,6 +734,10 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                     tools=litellm_tools,
                     tool_choice="auto",
                 )
+                u_dict = extract_usage_dict(getattr(response, "usage", None))
+                if u_dict:
+                    get_cost_tracker().record(_ask_settings.default_model, u_dict)
+
                 message = response.choices[0].message
                 tool_calls = getattr(message, "tool_calls", None)
                 if not tool_calls:
@@ -441,16 +783,32 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                             )
                             tool_args = {"_raw": str(tool_args)[:500]}
 
-                    if not output_json:
+                    if is_stream_json:
+                        print(
+                            json.dumps(
+                                {"type": "tool_use", "name": tool_name, "input": tool_args},
+                                ensure_ascii=False,
+                            ),
+                            flush=True,
+                        )
+                    elif not quiet_visuals:
                         print(f"[Tool] {tool_name}({tool_args})")
                     result = await _execute_ask_tool(tool_name, tool_args)
                     from ..utils.result_clip import clip_tool_result
 
-                    result = clip_tool_result(str(result))
+                    result = clip_tool_result(str(result), spill_to_file=True, tool_name=tool_name)
+                    if is_stream_json:
+                        print(
+                            json.dumps(
+                                {"type": "tool_result", "name": tool_name, "preview": result[:400]},
+                                ensure_ascii=False,
+                            ),
+                            flush=True,
+                        )
 
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
 
-            if not output_json:
+            if not quiet_visuals:
                 last_streamed = getattr(display, "_last_streamed_text", "")
                 already_streamed_final = (
                     display._streamed
@@ -461,26 +819,40 @@ def ask(ctx, prompt: str, model: Optional[str], output_json: bool, full: bool):
                     display.agent_message(result_text)
             return result_text
         except Exception as e:
-            # ISSUE-020：堆栈不再丢弃——记进日志；--debug 下再打到终端。
-            # 默认不带 exc_info：终端只留短错误+中文下一步，堆栈 --debug 才给。
             logger.error(f"ask failed: {e}", exc_info=debug)
             if debug:
                 traceback.print_exc()
-            if output_json:
+            if is_stream_json:
+                print(json.dumps({"type": "error", **_error_payload(e)}, ensure_ascii=False))
+            elif is_json_mode:
                 print(json.dumps(_error_payload(e), ensure_ascii=False))
             else:
                 _show_error(e)
-            # 失败必须反映到退出码：脚本与 CI 只认退出码，
-            # 只打印错误再正常返回会让它们把失败当成成功。
             raise SystemExit(1)
         finally:
-            # ISSUE-018：ask 退出前清理后台进程（与 repl.run_graph 的 finally 同构）。
-            # SystemExit 会穿过 finally，退出码语义不变；清理在事件循环内直接 await。
+            display._quiet = old_quiet
             await _cleanup_background()
 
     result_text = asyncio.run(run_full() if full else run_single())
-    # ISSUE-017：--json 不再是死参数——只输出最终 JSON 一行，便于脚本解析。
-    if output_json:
+    if is_stream_json:
+        stats = get_cost_tracker().snapshot()
+        print(
+            json.dumps(
+                {
+                    "type": "result",
+                    "answer": result_text,
+                    "usage": {
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.completion_tokens,
+                        "cached_tokens": stats.cached_tokens,
+                        "cost_usd": round(stats.total_cost_usd, 6),
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    elif is_json_mode:
         print(json.dumps({"answer": result_text}, ensure_ascii=False))
 
 

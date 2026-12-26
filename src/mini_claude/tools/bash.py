@@ -221,7 +221,7 @@ class RunCommandTool(BaseTool):
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds (default: 30)",
+                    "description": "Timeout in seconds (default: 120, max: 600)",
                 },
             },
             "required": ["command"],
@@ -237,7 +237,7 @@ class RunCommandTool(BaseTool):
             },
             {
                 "description": "Run Python script",
-                "input": {"command": "python script.py", "timeout": 60},
+                "input": {"command": "python script.py", "timeout": 120},
                 "expected_output": "Exit code: 0\nScript output here...",
             },
             {
@@ -247,7 +247,8 @@ class RunCommandTool(BaseTool):
             },
         ]
 
-    async def execute(self, command: str, timeout: int = 30) -> str:
+    async def execute(self, command: str, timeout: int = 120) -> str:
+        timeout = max(1, min(int(timeout), 600))
         # 分级安全校验：blocked 硬拒；safe 直通；confirm 仅在权限系统已显式放行时执行
         level, reason = classify_command_safety(command)
         if level == "blocked":
@@ -403,7 +404,8 @@ class TaskOutputTool(BaseTool):
     def description(self) -> str:
         return (
             "Read the current output of a background task started by run_background. "
-            "Use task_id from run_background's result. Unknown ids list available ones."
+            "Use task_id from run_background's result. Pass wait_seconds (e.g. 15-30) "
+            "to wait for the task to finish instead of polling repeatedly. Unknown ids list available ones."
         )
 
     @property
@@ -417,16 +419,31 @@ class TaskOutputTool(BaseTool):
                     "description": "Only read the last N bytes (default 4000)",
                     "default": 4000,
                 },
+                "wait_seconds": {
+                    "type": "integer",
+                    "description": (
+                        "Optional seconds to wait for completion before reading output "
+                        "(0 = return immediately, max 60). Prefer e.g. 15-30 for builds/tests."
+                    ),
+                    "default": 0,
+                },
             },
             "required": ["task_id"],
         }
 
-    async def execute(self, task_id: str, tail_bytes: int = 4000) -> str:
+    async def execute(self, task_id: str, tail_bytes: int = 4000, wait_seconds: int = 0) -> str:
         out_path = _background_outputs.get(task_id)
         proc = _background_processes.get(task_id)
         if out_path is None:
             available = ", ".join(_background_outputs) or "(none)"
             return f"Error: 未知后台任务 {task_id!r}。可用任务: {available}"
+
+        wait_sec = max(0, min(int(wait_seconds or 0), 60))
+        if wait_sec > 0 and proc is not None and proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=wait_sec)
+            except asyncio.TimeoutError:
+                pass
 
         try:
             with open(out_path, "rb") as f:

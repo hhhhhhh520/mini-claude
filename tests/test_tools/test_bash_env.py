@@ -83,6 +83,8 @@ async def test_session_env_reaches_subprocess_env(tmp_path, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_create_subprocess_shell)
+    monkeypatch.setattr(bash_mod, "_background_processes", {})
+    monkeypatch.setattr(bash_mod, "_background_outputs", {})
     set_session_env({"MC_X": "1"})
     bash_mod.set_session_cwd(str(tmp_path))
 

@@ -113,22 +113,19 @@ class ToolCache:
         return None
 
     def _extract_file_path(self, tool_name: str, params: Dict[str, Any]) -> Optional[str]:
-        """Extract file path from tool parameters.
+        """Extract resolved file path from tool parameters (relative to workspace_root)."""
+        raw = params.get("path") if isinstance(params, dict) else None
+        if not raw or not isinstance(raw, str):
+            return None
+        if not os.path.isabs(raw):
+            try:
+                from ..config.settings import settings
 
-        Args:
-            tool_name: Tool name
-            params: Tool parameters
-
-        Returns:
-            File path or None
-        """
-        # Most file tools use 'path' parameter
-        if "path" in params:
-            return params["path"]
-        # search_content uses 'path' for base directory
-        if tool_name == "search_content" and "path" in params:
-            return params["path"]
-        return None
+                if settings.workspace_root:
+                    return os.path.abspath(os.path.join(settings.workspace_root, raw))
+            except Exception:
+                pass
+        return os.path.abspath(raw)
 
     def is_cacheable(self, tool_name: str) -> bool:
         """Check if a tool's results can be cached.
@@ -173,8 +170,8 @@ class ToolCache:
         # Check file modification time for file-based tools
         if entry.file_path and entry.file_mtime is not None:
             current_mtime = self._get_file_mtime(entry.file_path)
-            if current_mtime is not None and current_mtime > entry.file_mtime:
-                # File was modified, invalidate cache
+            if current_mtime is None or current_mtime != entry.file_mtime:
+                # File was modified/restored/deleted, invalidate cache
                 self._evict_entry(key)
                 self._stats.total_misses += 1
                 return None, False

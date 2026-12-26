@@ -310,12 +310,21 @@ class ToolRegistry:
                     span.set_attribute("tool.success", True)
                     span.set_attribute("tool.result_length", len(result) if result else 0)
 
-                # Cache successful result if cacheable
+                # Cache successful result if cacheable; invalidate stale file/search cache after writes
                 if settings.tool_cache_enabled and not result.startswith("Error"):
                     from .cache import get_tool_cache
 
                     cache = get_tool_cache()
-                    cache.set(name, params, result)
+                    if name in (
+                        "write_file",
+                        "edit_file",
+                        "force_write",
+                        "run_command",
+                        "memory_save",
+                    ):
+                        cache.invalidate()
+                    else:
+                        cache.set(name, params, result)
 
                 # Log to audit if available
                 if audit:

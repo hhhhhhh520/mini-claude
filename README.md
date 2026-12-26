@@ -5,19 +5,22 @@
 **迷你版 Claude Code** — 工具调用 + 主从多 Agent 并发，在一个 CLI 里跑完整开发循环。
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/Tests-2354%20collected-brightgreen)](tests/)
-[![Tools](https://img.shields.io/badge/Tools-17%20core%20%2F%2030%20total-orange)](#可用工具30个默认精炼暴露17个核心工具)
+[![Tests](https://img.shields.io/badge/Tests-2376%20collected-brightgreen)](tests/)
+[![Tools](https://img.shields.io/badge/Tools-18%20core%20%2F%2031%20total-orange)](#可用工具31个默认精炼暴露18个核心工具)
 [![Models](https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Ollama-green)](#特性)
 
 </div>
 
 ## 特性
 
-- **工具调用**：默认向主模型暴露 **17 个高信噪比核心编程工具**（总注册 30 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、计划审批、任务清单及子 Agent 探索/执行
+- **工具调用**：默认向主模型暴露 **18 个高信噪比核心编程工具**（总注册 31 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、仓库符号骨架（`repo_map`）、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、计划审批、任务清单及子 Agent 探索/执行；同一轮连续只读工具经 `asyncio.gather` 自动并发提速并保序回传
+- **原地交互审批 + 彩色 Diff + 即时语法诊断**：确认级命令/路径/MCP 调用不再中断整轮对话，支持终端原地 `y`（放行本次）/ `a`（会话放行）/ `n [理由]`（拒绝并把原因直接反馈模型调整方案）；`edit_file`/`write_file` 落盘后自动渲染彩色统一 Diff（`+N -M`），内置 Stale File Guard 拦截外部并发修改，并对 `.py`/`.json`/`.toml` 自动附带 `[Diagnostics]` 即时语法校验
+- **Prompt Caching + 思考流 + 成本追踪 + 多模态**：系统提示按"静态指令/技能在前、易变 Hook 上下文在后"排列并自动为 Claude 注入 `cache_control` 断点；实时统计流式 `usage`（含 cached/reasoning tokens）与会话费用（底部状态栏 + `/cost`）；支持思考模型 `[Thinking]` 淡色流式输出，支持 `@image` / `--image` 多模态图片输入
+- **Git 上下文 + 两阶段上下文治理**：`<git_context>` 自动感知当前分支、脏文件与近期提交；超长工具输出按头 72%+尾 28% 截取并将完整原文落盘 `<工作区>/.mini-claude/tool-outputs/`；预算告警前先跑零 LLM 成本 Micro-Compact 折叠早期大工具输出，仍超限再触发摘要压缩
 - **主Agent + 子Agent隔离协作**：主Agent保持上下文精炼，可通过 `spawn_agent` 派发子Agent执行代码库探索调研或独立文件修改（默认等待并直接带回结论，`wait=false` 支持后台并发 + `get_result` 收集）
 - **文件锁机制**：支持多Agent安全并行开发同一项目，自动检测冲突
 - **多模型支持**：Claude / OpenAI / Gemini / DeepSeek / Ollama 及任意本地 OpenAI 兼容端点（如 `llama-server`）
-- **混合CLI模式**：REPL交互 + 命令行参数（`--workspace` / `--model` 在 `repl`、`ask`、`ask --full` 统一生效）
+- **现代 REPL + Unix CLI 管道**：REPL 内置 `/` 与 `@path` 模糊 Tab 补全、`@file` 内联附文件（拦截 `.env`/密钥文件）、`!cmd` 透传 Shell 并共享 cwd/env、`Alt+Enter` 多行输入、底部实时状态栏、回合中 `Ctrl+C` 优雅取消及 `/diff` `/undo` `/init` `/cost` `/map` 开发快捷命令；CLI 支持 `git diff | mini-claude -p "review"`、`-c/--continue`、`-r/--resume`、`--max-turns`、`--permission-mode`、`--output-format text|json|stream-json` 与 `--image`
 - **分层命令安全 + 权限联动**：硬安全红线（高危破坏、`.env`/`.ssh` 等敏感路径、`python -c`/`node -e`/`find -exec`/禁用模块）在任何模式下均硬拒；Windows/Unix 常用研发命令及安全组合命令（`&&`/`||`/`|`）直接放行；`pip install`、`git push`、重定向等非常规命令自动接入 `PermissionManager` 确认通道（回 `yes` 会话放行）
 - **会话持久化与用户画像**：SQLite checkpoint + 启动时恢复提示，`/save`、`/load`、`/resume` 与 `/reset` 完整同步底层 checkpoint 线程；`/profile` 用户画像（语言、工作流、自定义偏好提示词、默认模型）实时生效并注入系统上下文
 - **工具降级**：连续失败 3 次自动跳过工具，10 分钟后自动恢复
@@ -32,7 +35,7 @@
 - **多工作目录**：`/add-dir <目录>` 会话级追加工作根（路径校验对所有已注册根放行，保护路径与穿越检查不放松）
 - **后台任务**：`run_background` 输出落盘，`task_output`/`task_kill` 读取与终止（对齐 BashOutput/KillShell）
 - **模型热切换**：`/model <name>` 会话内即时切换（含子代理），`.env` 默认值不动
-- **测试规模**：2354 个测试用例（实测 `--collect-only` 收集数）
+- **测试规模**：2376 个测试用例（实测 `--collect-only` 收集数）
 
 ## 安装
 
@@ -57,35 +60,49 @@ pip install -e ".[dev]" -c constraints.txt
 
 ```bash
 mini-claude
+
+# 免确认直接续跑最近一次会话 / 恢复指定会话线程
+mini-claude -c
+mini-claude -r <thread_id>
+
+# 指定初始权限模式或工作区进入 REPL
+mini-claude -w ./my-repo --permission-mode accept_edits
 ```
 
-进入交互式环境，支持多轮对话和工具调用。
+进入交互式环境，支持多轮对话、工具调用与高频研发快捷操作：
+- **Tab 补全**：输入 `/` 补全斜杠命令，输入 `@` 模糊搜索并补全工作区文件
+- **`@file` / `@image` 内联引用**：如 `解释 @src/app.py 里的鉴权逻辑` 或 `根据 @ui.png 调样式`（自动拦截 `.env`/`.ssh`/`*.pem` 等敏感路径）
+- **`!command` Shell 透传**：如 `!git status`、`!pytest -q`，直接运行并共享会话 `cwd`/环境变量，输出简报带入下一轮对话上下文
+- **快捷交互**：`Alt+Enter` 换行多行输入，`Shift+Tab` 循环切换权限模式（`default` / `accept_edits` / `plan` / `bypass`），生成中按 `Ctrl+C` 仅取消当前回合不退出 REPL
+- **开发命令**：`/diff` 查看本会话文件改动对比，`/undo [all]` 撤销最近一次（或全部）文件编辑，`/init [--force]` 自动扫描技术栈生成 `CLAUDE.md`，`/cost` 查看 Token/缓存命中率/费用明细，`/map [path]` 打印仓库代码符号骨架
 
-### 命令模式
+### 命令模式与 Unix 管道（Headless `-p`）
 
 ```bash
-# 简单问答
+# 快捷单次问答
 mini-claude ask "你好，介绍一下你自己"
 
-# 文件操作
-mini-claude ask "读取README.md文件"
-mini-claude ask "列出src目录下的所有Python文件"
+# 类 Claude Code 的 headless 全循环模式（支持任意选项顺序与 stdin 管道）
+mini-claude -p --max-turns 12 "修复 billing/calc.py 里的测试失败并运行 pytest 验证"
+git diff | mini-claude -p "审查本次变更的潜在风险"
+pytest -q 2>&1 | mini-claude -p --max-turns 10 "根据报错定位并修复代码"
 
-# Web搜索
-mini-claude ask "搜索Python异步编程最佳实践"
+# 机器可读输出（适配脚本 / CI / IDE 集成）
+mini-claude -p --output-format json "总结当前仓库架构"
+mini-claude -p --output-format stream-json --permission-mode plan "输出重构方案"
 
-# 代码分析
-mini-claude ask "分析当前项目的代码结构"
+# 附带本地图片进行多模态问答
+mini-claude -p -i screenshot.png "分析这张截图里的报错信息"
 
-# 完整主循环（多步工具/错误恢复，慢但能多轮）
+# 完整主循环显式子命令形式（等价于 -p）
 mini-claude ask --full "并行创建三个 API 模块并自验"
 ```
 
 | 模式 | 循环 | 单次内多轮 | 跨会话恢复 | 花费 | 用途 |
 |------|------|-----------|-----------|------|------|
-| `ask`（默认） | 快捷两步 | 否 | 否 | 便宜 | 问答、单批工具 |
-| `ask --full` | 完整主图 | 是 | 否（无 checkpoint） | 贵 | 单条命令多步活 |
-| REPL | 完整主图+会话 | 是 | 是 | 贵 | 日常干活 |
+| `ask`（默认） | 快捷多轮工具 | 是（受 `ask_max_tool_rounds` 限） | 否 | 便宜 | 轻量问答、简单单步工具 |
+| `-p` / `ask --full` | 完整主图 | 是（`--max-turns` 可控） | 否（无 checkpoint） | 中/高 | 管道修 Bug、CI 脚本、多步自动化 |
+| REPL（`-c` / `-r`） | 完整主图+会话 | 是 | 是 | 中/高 | 日常深度研发、原地审批、Diff/Undo |
 
 ### 查看状态
 
@@ -252,28 +269,29 @@ ANTHROPIC_API_KEY=your-claude-key
 GOOGLE_API_KEY=your-gemini-key
 ```
 
-## 可用工具（30个，默认精炼暴露17个核心工具）
+## 可用工具（31个，默认精炼暴露18个核心工具）
 
-> 主 Agent 默认仅暴露 17 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 30 个工具。
+> 主 Agent 默认仅暴露 18 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 31 个工具。
 
-### 文件操作与代码检索 (8个)
+### 文件操作与代码检索 (9个)
 | 工具 | 功能 |
 |------|------|
-| `read_file` | 读取文件内容（支持行区间） |
-| `write_file` | 写入文件（支持空文件创建、原子写与冲突检测） |
-| `edit_file` | 精确替换编辑文件（默认要求 `old_text` 唯一匹配防误改，`replace_all=true` 批量替换；自动兼容并保持 `CRLF`/`LF` 行尾） |
+| `read_file` | 读取文件内容（支持行区间、会话快照配合 Stale File Guard，超大文件自动走头尾保留 + 落盘） |
+| `write_file` | 写入文件（支持空文件创建、原子写、外部修改防护、彩色 Diff 与即时语法诊断） |
+| `edit_file` | 精确替换编辑文件（默认要求 `old_text` 唯一匹配、`replace_all=true` 批量替换；兼容 `CRLF`/`LF` 行尾；内置外部修改防覆盖、彩色 Diff 与 `.py`/`.json`/`.toml` 即时 `[Diagnostics]` 校验） |
 | `force_write` | 强制写入文件（忽略锁冲突，按需开启） |
 | `list_dir` | 列出目录内容 |
+| `repo_map` | 零依赖提取仓库目录树与核心类/函数/接口签名骨架（支持 Python AST + JS/TS/Go/Rust/Java），适合快速建立全局代码认知 |
 | `search_files` | 默认递归按 glob 搜索文件（异步线程执行，自动跳过 `.git`/`node_modules`/`.venv`/`__pycache__`） |
-| `search_content` | 默认递归按文本或正则（`regex=true`）搜索代码内容（自动跳过噪音目录与二进制文件，超长单行按命中点截取上下文） |
+| `search_content` | 支持目录递归与单文件按文本/正则（`regex=true`）搜索代码内容（自动跳过噪音目录与二进制文件，超长单行按命中点截取上下文） |
 | `list_locks` | 查看文件锁状态（按需开启） |
 
 ### 命令执行 (4个)
 | 工具 | 功能 |
 |------|------|
-| `run_command` | 执行Shell命令（默认在 `workspace_root` 起跑，`cd` 工作目录与显式 `export`/`set` 环境变量跨调用持久，精确保留真实退出码） |
+| `run_command` | 执行Shell命令（默认在 `workspace_root` 起跑、120s 超时上限 600s，`cd` 工作目录与显式 `export`/`set` 环境变量跨调用持久，精确保留真实退出码） |
 | `run_background` | 后台执行长时间命令（输出重定向落盘防管道阻塞） |
-| `task_output` | 读取后台任务输出（对齐 BashOutput） |
+| `task_output` | 读取后台任务输出（对齐 BashOutput，支持 `wait_seconds` 阻塞等待避免空轮询） |
 | `task_kill` | 终止后台任务（对齐 KillShell） |
 
 ### Web (3个)
@@ -329,18 +347,18 @@ Lock & Persistence Layer (file_lock.py + AsyncSqliteSaver)
 ```
 mini-claude/
 ├── src/mini_claude/
-│   ├── cli/          # CLI入口 + REPL + 模块化斜杠命令处理器
-│   ├── agent/        # Agent核心（精简 LangGraph 状态机 + 子代理管理）
-│   ├── tools/        # 工具层（30个注册工具，默认暴露17个核心工具）
+│   ├── cli/          # CLI入口 + REPL + 原地审批 + 补全/@file/!shell + 模块化斜杠命令
+│   ├── agent/        # Agent核心（精简 LangGraph 状态机 + 并行只读批量执行 + 子代理管理）
+│   ├── tools/        # 工具层（31个注册工具，默认暴露18个核心工具，含 repo_map）
 │   ├── mcp/          # MCP客户端（stdio + streamable HTTP + OAuth 2.0）
 │   ├── hooks/        # Hooks十事件调度与执行器
 │   ├── permissions/  # 四模式 + Tool(specifier) 细粒度权限裁决
 │   ├── skills/       # Skills系统（加载/注册/调用）
-│   ├── llm/          # LLM抽象层 + 系统提示词与环境块装配
+│   ├── llm/          # LLM抽象层 + Prompt Caching + 思考流 + 成本追踪 + 系统提示词装配
 │   ├── config/       # Pydantic分层配置管理
 │   ├── monitoring/   # 指标、健康检查与 OpenTelemetry 追踪
-│   └── utils/        # 安全分级、文件历史回退、文件锁、CLAUDE.md 加载等
-└── tests/            # 测试套件（2354 个用例）
+│   └── utils/        # 安全分级、文件防覆盖、即时语法诊断、Git/骨架提取、Micro-Compact、文件锁等
+└── tests/            # 测试套件（2376 个用例）
 ```
 
 ## License

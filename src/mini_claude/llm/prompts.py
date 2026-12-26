@@ -449,7 +449,8 @@ CORRECT - Use tools instead:
 ### Tool hygiene
 - Prefer dedicated tools over `run_command` (read_file > cat, list_dir > ls).
 - `edit_file` requires exact old_text — read the file section first, then edit.
-- Use `search_content` / `search_files` to locate code before reading files.
+- Use `repo_map`, `search_content`, or `search_files` to locate code before reading files.
+- If `edit_file` / `write_file` reports `[Diagnostics]` syntax errors, fix them immediately.
 - Very large tool outputs are truncated (a note shows the original size);
   narrow your query instead of re-reading everything.
 
@@ -506,6 +507,15 @@ def build_env_block() -> str:
         lines.append("shell: /bin/sh —— ls/pwd/grep 等常规工具可用")
     lines.append(f"platform: {platform.system()} {platform.release()}")
     lines.append("</env>")
+    try:
+        from ..utils.repo_context import get_git_context_block
+
+        git_block = get_git_context_block(primary)
+        if git_block:
+            lines.append("")
+            lines.append(git_block)
+    except Exception:
+        pass
     return "\n".join(lines)
 
 
@@ -604,18 +614,8 @@ def build_system_messages(hook_context: str = "") -> list:
     except Exception as e:
         logger.debug("profile injection failed: %s", e)
 
-    # UserPromptSubmit hook 注入的回合级上下文（P5 对齐 Claude Code）
-    hook_ctx = (hook_context or "").strip()
-    if hook_ctx:
-        system_msgs.append(
-            {
-                "role": "system",
-                "content": ("以下内容来自 UserPromptSubmit hook（仅本回合有效）：\n\n" + hook_ctx),
-            }
-        )
-
-    # Inject skills as a dedicated system message（小模型更关注近期上下文，
-    # 但系统消息本就整体前置，这里保持与旧行为一致的完整 skill 说明）。
+    # Inject skills as a dedicated system message（置于静态前缀末尾、易变 hook_context 之前，
+    # 保证 system + CLAUDE.md + user_profile + skills 稳定命中 Prompt Caching 前缀缓存）。
     try:
         from mini_claude.skills.registry import get_skill_registry
 
@@ -642,6 +642,16 @@ def build_system_messages(hook_context: str = "") -> list:
             system_msgs.append({"role": "system", "content": "\n".join(parts)})
     except Exception as e:  # skills 失效不应阻断主链路，但必须可见
         logger.debug("skills injection failed: %s", e)
+
+    # UserPromptSubmit hook 注入的回合级易变上下文放最后，避免破坏前序稳定提示词前缀缓存
+    hook_ctx = (hook_context or "").strip()
+    if hook_ctx:
+        system_msgs.append(
+            {
+                "role": "system",
+                "content": ("以下内容来自 UserPromptSubmit hook（仅本回合有效）：\n\n" + hook_ctx),
+            }
+        )
 
     return system_msgs
 

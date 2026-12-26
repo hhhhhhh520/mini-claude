@@ -288,55 +288,130 @@ class TokenCounter:
             "action": None,
         }
 
+    def _split_head_and_tail(
+        self,
+        messages: List[Dict[str, Any]],
+        keep_first: int = 1,
+        keep_last: int = 4,
+    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """安全切分 (head, middle, tail)，守住三条协议与任务语义红线：
+
+        1. 前置所有连续 `role == "system"` 消息整体保留在 head（避免双 system 时把 skills 摘要掉）；
+        2. 当前活跃回合的最后一条 `role == "user"` 指令必须落在 tail 内（防止压缩后丢失当前指令退回旧回合）；
+        3. 绝不从 `assistant(tool_calls)` 与其 `role == "tool"` 结果中间切开（避免孤儿 tool 触发网关 400）。
+        """
+        n = len(messages)
+        # 仅将真正的前置 system 消息（以及二次截断时已在最前的历史摘要）划入 head；
+        # 严禁把第 1 轮普通 user 消息错当系统消息钉在最前（act_node 是在压缩之后才前置 system 的）
+        head_end = 0
+        while head_end < n:
+            m = messages[head_end]
+            role = m.get("role")
+            is_summary = role == "assistant" and "[历史对话摘要]" in str(m.get("content", ""))
+            if role == "system" or (head_end < max(keep_first, 0) and is_summary):
+                head_end += 1
+            else:
+                break
+
+        tail_start = max(head_end, n - max(keep_last, 0))
+
+        # 保护当前活跃回合的最后一条 user 指令不被切进 middle / 丢弃
+        last_user_idx: Optional[int] = None
+        for idx in range(n - 1, head_end - 1, -1):
+            if messages[idx].get("role") == "user":
+                last_user_idx = idx
+                break
+        if last_user_idx is not None and tail_start > last_user_idx:
+            tail_start = last_user_idx
+
+        # 禁止在 assistant(tool_calls) 与 tool 结果之间切断
+        while tail_start > head_end and messages[tail_start].get("role") == "tool":
+            tail_start -= 1
+        # 若退到 head_end 仍以孤儿 tool 开头，跳过孤儿 tool
+        while tail_start < n and messages[tail_start].get("role") == "tool":
+            tail_start += 1
+
+        return messages[:head_end], messages[head_end:tail_start], messages[tail_start:]
+
+    @staticmethod
+    def _shrink_tool_messages_to_fit(
+        msgs: List[Dict[str, Any]], max_tool_chars: int
+    ) -> List[Dict[str, Any]]:
+        """超预算兜底：优先压薄超长 role=tool 正文（保头 70% + 尾 30%），保留 system 与 user 指令完整。"""
+        out: List[Dict[str, Any]] = []
+        cap = max(300, max_tool_chars)
+        for msg in msgs:
+            content = msg.get("content", "")
+            if msg.get("role") == "tool" and isinstance(content, str) and len(content) > cap:
+                head_len = int(cap * 0.7)
+                tail_len = max(60, cap - head_len - 40)
+                clipped = (
+                    f"{content[:head_len]}\n"
+                    f"...[budget truncated {len(content) - head_len - tail_len} chars]...\n"
+                    f"{content[-tail_len:]}"
+                )
+                out.append({**msg, "content": clipped})
+            else:
+                out.append(msg)
+        return out
+
     def truncate_messages(
         self,
         messages: List[Dict[str, Any]],
-        keep_first: int = 1,  # Keep system message
+        keep_first: int = 1,  # Keep system message(s)
         keep_last: int = 4,  # Keep recent context
     ) -> List[Dict[str, Any]]:
-        """Truncate messages to fit within budget.
-
-        Args:
-            messages: List of messages
-            keep_first: Number of messages to keep from start (system prompt)
-            keep_last: Number of messages to keep from end (recent context)
-
-        Returns:
-            Truncated message list
-        """
+        """Truncate messages to fit within budget while preserving active user turn and tool pairing."""
         if len(messages) <= keep_first + keep_last:
-            # Even if small list, check if content fits
             stats = self.get_usage_stats(messages)
             if not stats["is_over_budget"]:
                 return messages
 
-        # Keep first and last, remove middle
-        first = messages[:keep_first]
-        last = messages[-keep_last:] if len(messages) > keep_first else []
-
-        # Check if truncated fits
+        first, _, last = self._split_head_and_tail(
+            messages, keep_first=keep_first, keep_last=keep_last
+        )
         truncated = first + last
         stats = self.get_usage_stats(truncated)
-
         if not stats["is_over_budget"]:
             return truncated
 
-        # Still over budget, reduce keep_last
-        while keep_last > 1 and stats["is_over_budget"]:
-            keep_last -= 1
-            last = messages[-keep_last:] if len(messages) > keep_last else []
+        # 仍超预算时，先只裁剪 last 中「最后一条 user 指令之前」的旧消息（且整组跳过 tool，不留孤儿）
+        while stats["is_over_budget"] and len(last) > 1:
+            last_user_pos = None
+            for idx in range(len(last) - 1, -1, -1):
+                if last[idx].get("role") == "user":
+                    last_user_pos = idx
+                    break
+            if last_user_pos is None or last_user_pos == 0:
+                break
+            # 丢弃 last[0] 及其后紧跟的 tool 结果（保持协议完整）
+            drop_end = 1
+            while drop_end < last_user_pos and last[drop_end].get("role") == "tool":
+                drop_end += 1
+            last = last[drop_end:]
             truncated = first + last
             stats = self.get_usage_stats(truncated)
 
-        # If still over budget, truncate content of individual messages
+        # 若仅剩 head + 当前活跃回合仍超预算，优先压薄 role=tool 正文而非砍掉当前 user 指令
         if stats["is_over_budget"] and truncated:
-            # Truncate each message content to fit
-            max_tokens_per_msg = self.token_budget // len(truncated)
+            for cap in (2000, 1000, 500):
+                shrunk = self._shrink_tool_messages_to_fit(truncated, cap)
+                stats = self.get_usage_stats(shrunk)
+                truncated = shrunk
+                if not stats["is_over_budget"]:
+                    return truncated
+
+        # 最终兜底（如单条极大 user 消息）：按比例裁剪超长非 system 消息正文
+        if stats["is_over_budget"] and truncated:
+            max_tokens_per_msg = max(64, self.token_budget // len(truncated))
             result = []
             for msg in truncated:
                 content = msg.get("content", "")
-                if isinstance(content, str) and len(content) > max_tokens_per_msg * 4:
-                    # Truncate content to fit
+                if (
+                    msg.get("role") != "system"
+                    and isinstance(content, str)
+                    and len(content) > max_tokens_per_msg * 4
+                ):
                     max_chars = max_tokens_per_msg * 4
                     truncated_content = content[:max_chars] + "\n...[truncated]..."
                     result.append({**msg, "content": truncated_content})
@@ -403,13 +478,18 @@ class TokenCounter:
                 messages, keep_first=keep_first, keep_last=keep_last
             ), None
 
-        # Split messages
-        first = messages[:keep_first]
-        middle = messages[keep_first:-keep_last]
-        last = messages[-keep_last:]
+        # 安全切分：保留所有前置 system + 当前活跃回合 user 指令 + 完整 tool_calls/tool 对
+        first, middle, last = self._split_head_and_tail(
+            messages, keep_first=keep_first, keep_last=keep_last
+        )
 
         if not middle:
-            return first + last, None
+            combined = first + last
+            if self.get_usage_stats(combined)["is_over_budget"]:
+                return self.truncate_messages(
+                    combined, keep_first=len(first), keep_last=max(len(last), 1)
+                ), None
+            return combined, None
 
         # Build summarization prompt
         middle_text = self._format_messages_for_summary(middle)
@@ -457,12 +537,11 @@ class TokenCounter:
             # Record success - reset circuit breaker
             self._record_summarize_success()
 
-            # Verify the result fits within budget
+            # Verify the result fits within budget (保留 head + summary 且绝不砍掉当前活跃 user 回合)
             stats = self.get_usage_stats(result)
             if stats["is_over_budget"]:
-                # Still over budget, truncate further
                 return self.truncate_messages(
-                    result, keep_first=keep_first, keep_last=keep_last - 1
+                    result, keep_first=len(first) + 1, keep_last=max(len(last), 1)
                 ), summary
 
             return result, summary

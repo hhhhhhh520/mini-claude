@@ -1,11 +1,98 @@
 """LiteLLM provider wrapper."""
 
 import asyncio
-from typing import Optional, List, Dict, Any, AsyncIterator
+import base64
+import mimetypes
+from pathlib import Path
+from typing import Optional, List, Dict, Any, AsyncIterator, Tuple
 
 from litellm import acompletion, completion
 
 from mini_claude.config.settings import settings, ModelProvider
+from .cost import extract_usage_dict
+
+
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+def apply_prompt_caching(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]],
+    provider: ModelProvider,
+) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+    """为支持显式缓存的提供商注入 Prompt Caching 断点（不修改入参原对象）。
+
+    Claude / Anthropic 策略（对齐 Claude Code 最多 4 断点布局）：
+    1. 最后一个稳定 system 消息打 ephemeral 断点；
+    2. 最后一个 tool schema 打 ephemeral 断点；
+    3. 非 system 对话消息达到 4 条及以上时，对倒数第二条打断点，实现多轮前缀复用。
+    """
+    if not getattr(settings, "prompt_caching_enabled", True):
+        return messages, tools
+    if provider != ModelProvider.CLAUDE:
+        return messages, tools
+
+    new_msgs = [dict(m) for m in messages]
+    new_tools = [dict(t) for t in tools] if tools else tools
+
+    def _tag_msg(msg: Dict[str, Any]) -> None:
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            msg["content"] = [
+                {"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}
+            ]
+        elif isinstance(content, list) and content:
+            copied = [dict(part) if isinstance(part, dict) else part for part in content]
+            for part in reversed(copied):
+                if isinstance(part, dict):
+                    part["cache_control"] = {"type": "ephemeral"}
+                    break
+            msg["content"] = copied
+
+    # 1. System 尾断点
+    sys_indices = [i for i, m in enumerate(new_msgs) if m.get("role") == "system"]
+    if sys_indices:
+        _tag_msg(new_msgs[sys_indices[-1]])
+
+    # 2. Tools 尾断点
+    if new_tools:
+        new_tools[-1] = {**new_tools[-1], "cache_control": {"type": "ephemeral"}}
+
+    # 3. 对话历史断点（倒数第 2 条非 system 消息，确保上一轮全部工具/问答进入缓存）
+    non_sys_indices = [i for i, m in enumerate(new_msgs) if m.get("role") != "system"]
+    if len(non_sys_indices) >= 4:
+        _tag_msg(new_msgs[non_sys_indices[-2]])
+
+    return new_msgs, new_tools
+
+
+def build_multimodal_user_content(text: str, image_paths: List[str]) -> Any:
+    """将文本与本地图片路径构造成 OpenAI/LiteLLM 标准多模态消息内容。
+
+    若无合法图片，直接返回纯字符串以保持最大兼容性。
+    """
+    if not image_paths:
+        return text
+
+    parts: List[Dict[str, Any]] = []
+    if text:
+        parts.append({"type": "text", "text": text})
+
+    attached = 0
+    for raw_path in image_paths:
+        p = Path(raw_path)
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        size = p.stat().st_size
+        if size <= 0 or size > MAX_IMAGE_BYTES:
+            continue
+        mime = mimetypes.guess_type(str(p))[0] or "image/png"
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        attached += 1
+
+    return parts if attached > 0 else text
 
 
 class LLMProvider:
@@ -56,15 +143,17 @@ class LLMProvider:
         """Send a chat completion request with retry on transient errors."""
         model_name = self.get_model_name()
 
+        cached_messages, cached_tools = apply_prompt_caching(messages, tools, self.provider)
+
         kwargs = {
             "model": model_name,
-            "messages": messages,
+            "messages": cached_messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
 
-        if tools:
-            kwargs["tools"] = tools
+        if cached_tools:
+            kwargs["tools"] = cached_tools
         if tool_choice:
             kwargs["tool_choice"] = tool_choice
 
@@ -130,36 +219,67 @@ class LLMProvider:
         max_tokens: int = 4096,
         stream_callback=None,
         tool_stream_callback=None,  # New: callback for tool arguments streaming
+        reasoning_callback=None,  # Optional callback for reasoning/thinking tokens
     ) -> Dict[str, Any]:
         """
         Stream chat completion with tool support.
-        Streams content tokens, then returns final response with tool_calls if any.
+        Streams content & reasoning tokens, captures usage, and returns final tool_calls if any.
         """
         model_name = self.get_model_name()
+        cached_messages, cached_tools = apply_prompt_caching(messages, tools, self.provider)
 
-        kwargs = {
+        kwargs: Dict[str, Any] = {
             "model": model_name,
-            "messages": messages,
+            "messages": cached_messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
         }
 
-        if tools:
-            kwargs["tools"] = tools
+        if cached_tools:
+            kwargs["tools"] = cached_tools
         if tool_choice:
             kwargs["tool_choice"] = tool_choice
+        if self.provider in (ModelProvider.OPENAI, ModelProvider.DEEPSEEK, ModelProvider.CLAUDE):
+            kwargs["stream_options"] = {"include_usage": True}
 
-        response = await acompletion(**kwargs)
+        try:
+            response = await acompletion(**kwargs)
+        except Exception as e:
+            if "stream_options" in kwargs and any(
+                kw in str(e).lower() for kw in ("stream_options", "unsupported", "unknown", "400")
+            ):
+                kwargs.pop("stream_options", None)
+                response = await acompletion(**kwargs)
+            else:
+                raise
 
         # Collect streamed response
-        content_parts = []
-        tool_calls_data = {}  # index -> {id, name, arguments}
+        content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_calls_data: Dict[int, Dict[str, Any]] = {}  # index -> {id, name, arguments}
+        captured_usage: Optional[Dict[str, int]] = None
 
         async for chunk in response:
-            if not chunk.choices or not chunk.choices[0].delta:
+            # 捕获尾部 usage chunk（stream_options={"include_usage": True}）
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage:
+                parsed_u = extract_usage_dict(chunk_usage)
+                if parsed_u:
+                    captured_usage = parsed_u
+
+            if not getattr(chunk, "choices", None) or not chunk.choices[0].delta:
                 continue
             delta = chunk.choices[0].delta
+
+            # Stream reasoning / thinking content (DeepSeek-R1, Spark-X2.6, Claude thinking, etc.)
+            reasoning_chunk = getattr(delta, "reasoning_content", None) or getattr(
+                delta, "reasoning", None
+            )
+            if reasoning_chunk:
+                reasoning_parts.append(reasoning_chunk)
+                if reasoning_callback:
+                    reasoning_callback(reasoning_chunk)
 
             # Stream content
             if delta.content:
@@ -198,6 +318,7 @@ class LLMProvider:
 
         # Build final response
         final_content = "".join(content_parts)
+        final_reasoning = "".join(reasoning_parts)
 
         # Convert tool_calls_data to list format
         final_tool_calls = None
@@ -214,11 +335,16 @@ class LLMProvider:
                         }
                     )
 
-        # Return in same format as non-streaming
-        return {
+        # Return in same format as non-streaming (+ usage / reasoning_content metadata)
+        out: Dict[str, Any] = {
             "content": final_content,
             "tool_calls": final_tool_calls,
         }
+        if captured_usage is not None:
+            out["usage"] = captured_usage
+        if final_reasoning:
+            out["reasoning_content"] = final_reasoning
+        return out
 
     def sync_chat(
         self,

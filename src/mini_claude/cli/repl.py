@@ -36,6 +36,12 @@ def _(event):
     event.app.exit(exception=EOFError, style="class:aborting")
 
 
+@bindings.add("escape", "enter")
+def _(event):
+    """Alt+Enter / Esc+Enter：在输入区插入换行，支持多行提示词编辑。"""
+    event.current_buffer.insert_text("\n")
+
+
 @bindings.add("s-tab")
 def _(event):
     """Shift+Tab：循环切换权限模式（P3-2，对齐 Claude Code）。"""
@@ -61,6 +67,29 @@ style = Style.from_dict(
 )
 
 
+def _render_bottom_toolbar() -> str:
+    """底部常驻状态栏：工作区(Git分支) | 权限模式 | 模型 | Token与费用。"""
+    try:
+        import os
+        from ..config.settings import settings
+        from ..llm.cost import get_cost_tracker
+        from ..permissions.manager import get_permission_manager
+        from ..utils.repo_context import get_git_branch
+        from ..utils.token_manager import get_token_counter
+
+        ws = settings.workspace_root or os.getcwd()
+        ws_name = os.path.basename(ws.rstrip("\\/")) or ws
+        branch = get_git_branch(ws)
+        ws_label = f"{ws_name} ({branch})" if branch else ws_name
+        mode = get_permission_manager().mode.value
+        model = settings.default_model
+        ctx_win = get_token_counter(model).limits.context_window
+        cost_seg = get_cost_tracker().format_toolbar_segment(context_window=ctx_win)
+        return f" {ws_label} | mode:{mode} (Shift+Tab) | {model} | {cost_seg} | Alt+Enter换行 / @文件 / !命令 "
+    except Exception:
+        return ""
+
+
 class REPLSession:
     """REPL session manager.
 
@@ -77,12 +106,19 @@ class REPLSession:
         _execution_state: Execution state for checkpoint recovery
     """
 
-    def __init__(self, history_file: str = ".mini_claude_history"):
+    def __init__(
+        self,
+        history_file: str = ".mini_claude_history",
+        *,
+        auto_continue: bool = False,
+        initial_thread_id: Optional[str] = None,
+    ):
         self.session: Optional[PromptSession] = None
         self.history_file = history_file
         self.running = False
         self.messages = []
-        self.thread_id = "default"
+        self.thread_id = initial_thread_id or "default"
+        self.auto_continue = auto_continue
         self.pending_confirmation_path: Optional[str] = None
         self.summary: Optional[str] = None
         self._profile_manager: Optional[UserProfileManager] = None
@@ -95,6 +131,8 @@ class REPLSession:
         # SessionStart hook 注入的会话级上下文（每回合与 UserPromptSubmit
         # 上下文合并进 hook_context；hook_context 是全量替换语义，每轮必带）
         self._session_hook_context = ""
+        # `!command` 直通 shell 输出的轻量上下文缓存（下一轮对话消费）
+        self._shell_passthrough_notes: list = []
         # auto-compact 限频时间戳（冷静期 60s，防止连续压缩空转）
         self._last_auto_compact_ts = 0.0
         # Task 清单跨会话落盘（收敛批次②D）：新会话装载的持久清单，
@@ -153,9 +191,14 @@ class REPLSession:
 
     def initialize(self):
         """Initialize the REPL session."""
+        from .completer import MiniClaudeCompleter
+
         self.session = PromptSession(
             history=FileHistory(self.history_file),
             auto_suggest=AutoSuggestFromHistory(),
+            completer=MiniClaudeCompleter(),
+            complete_while_typing=False,
+            bottom_toolbar=_render_bottom_toolbar,
             style=style,
             key_bindings=bindings,
             multiline=False,
@@ -349,20 +392,24 @@ class REPLSession:
         resumed = False
         has_previous = await self._check_previous_session()
         if has_previous:
-            try:
-                choice = await self.session.prompt_async(
-                    "\n发现上次未完成的会话，继续？[Y/n]: ", style=style
-                )
-                if choice.strip().lower() in ("", "y", "yes", "是"):
-                    display.console.print("[dim]正在恢复会话...[/]")
-                    resumed = True
-                    # Continue with existing checkpoint - graph will auto-load state
-                else:
-                    # Start fresh - use a new thread_id to avoid loading old checkpoint
-                    self.thread_id = f"thread_{int(__import__('time').time())}"
-                    display.console.print("[dim]开始新会话[/]")
-            except Exception as e:
-                logger.debug("session recovery prompt failed", error=str(e))
+            if self.auto_continue:
+                display.console.print(f"[dim]已自动接续上次会话（thread={self.thread_id}）...[/]")
+                resumed = True
+            else:
+                try:
+                    choice = await self.session.prompt_async(
+                        "\n发现上次未完成的会话，继续？[Y/n]: ", style=style
+                    )
+                    if choice.strip().lower() in ("", "y", "yes", "是"):
+                        display.console.print("[dim]正在恢复会话...[/]")
+                        resumed = True
+                        # Continue with existing checkpoint - graph will auto-load state
+                    else:
+                        # Start fresh - use a new thread_id to avoid loading old checkpoint
+                        self.thread_id = f"thread_{int(__import__('time').time())}"
+                        display.console.print("[dim]开始新会话[/]")
+                except Exception as e:
+                    logger.debug("session recovery prompt failed", error=str(e))
 
         # Task 清单跨会话落盘（收敛批次②D）：新会话（非 resume）装载持久清单，
         # 随首个回合增量播种进 state；resume 以 checkpoint 为准（不播种）
@@ -391,224 +438,285 @@ class REPLSession:
 
         graph = get_agent_graph()
 
-        while self.running:
-            try:
-                user_input = await self.session.prompt_async("\n> ", style=style)
+        # 安装交互式原地权限审批处理器（工具命中 ask/confirm 时现场弹 y/a/n，不中断主循环）
+        from .approval import (
+            make_repl_approval_handler,
+            reset_inline_approval_handler,
+            set_inline_approval_handler,
+        )
 
-                if not user_input.strip():
-                    continue
-
-                #  快速追加记忆（收敛批次④C）：写入项目 CLAUDE.md，
-                # 不进对话、不发给模型（对齐 Claude Code 的 # 快捷记忆）
-                if user_input.startswith("#") and len(user_input.strip()) > 1:
-                    try:
-                        from ..utils.claudemd import append_project_memory
-
-                        path = append_project_memory(user_input[1:].strip())
-                        display.console.print(f"[green]已记住（{path}）[/]")
-                    except Exception as mem_err:
-                        display.show_error(f"记忆写入失败：{mem_err}")
-                    continue
-
-                # Handle commands
-                if user_input.startswith("/"):
-                    # MCP prompt 斜杠命令（收敛批次②B）：/mcp__<server>__<prompt>
-                    # 命中即展开注入输入流（对齐 Claude Code）；未命中走原命令流程
-                    try:
-                        from ..mcp.global_tools import expand_mcp_prompt_command
-
-                        expanded = await expand_mcp_prompt_command(user_input.strip())
-                    except Exception:
-                        expanded = None
-                    if expanded:
-                        display.console.print(f"[dim]已展开 MCP prompt：{user_input.strip()}[/]")
-                        user_input = expanded
-                    else:
-                        handled = await self._handle_command(user_input.strip())
-                        if handled:
-                            continue
-
-                # Check for path confirmation response
-                user_lower = user_input.strip().lower()
-                if user_lower in ("yes", "y", "确认", "同意"):
-                    if self.pending_confirmation_path:
-                        from ..utils.confirmations import route_confirmation_key
-                        from ..utils.safety import approve_path
-
-                        key = self.pending_confirmation_path
-                        if not route_confirmation_key(key):
-                            # 非前缀键 = 普通路径放行
-                            approve_path(key)
-                        display.console.print(f"[green]OK {key}[/]")
-                        self.pending_confirmation_path = None
-                        user_input = "请继续执行之前的任务"
-
-                # Inject active skill if set
-                effective_input = user_input
-                if self._active_skill is not None:
-                    skill = self._active_skill
-                    args = self._active_skill_args
-                    skill_context = f"\n\n[Skill: {skill.name}]\n{skill.body}\n[/Skill]"
-                    if args:
-                        skill_context += f"\n\nUser arguments: {args}"
-                    effective_input = f"{user_input}{skill_context}"
-                    self._active_skill = None
-                    self._active_skill_args = ""
-
-                # auto-compact（收敛批次②）：回合前预算检查，超限即压缩落盘
-                # （播种新线程）。act 内的摘要只作用于当次 prompt，这里才是
-                # 真正缩减持久历史的地方（对齐 Claude Code auto-compact）。
-                await self._maybe_auto_compact(graph)
-
-                # UserPromptSubmit hook（P5 对齐）：exit 2 / decision=block 拦截本轮
-                # 输入（reason 展示给用户）；stdout / additionalContext 注入回合上下文
+        approval_token = set_inline_approval_handler(
+            make_repl_approval_handler(self.session, display)
+        )
+        try:
+            while self.running:
                 try:
-                    from ..hooks.dispatcher import get_hook_dispatcher
+                    user_input = await self.session.prompt_async("\n> ", style=style)
 
-                    (
-                        up_blocked,
-                        up_reason,
-                        up_context,
-                    ) = await get_hook_dispatcher().dispatch_user_prompt_submit(
-                        user_input, thread_id=self.thread_id
-                    )
-                except Exception as up_err:
-                    logger.debug("user prompt submit hook failed", error=str(up_err))
-                    up_blocked, up_reason, up_context = False, "", ""
-                if up_blocked:
-                    from rich.markup import escape
+                    if not user_input.strip():
+                        continue
 
-                    display.show_error(f"输入被 UserPromptSubmit hook 拦截：{up_reason}")
-                    continue
+                    # `!command` 用户直通 Shell（共享会话 cwd/env，绕过 LLM 并缓存简报供下轮引用）
+                    if user_input.startswith("!") and len(user_input.strip()) > 1:
+                        from rich.markup import escape as _esc
+                        from .completer import run_shell_passthrough
 
-                # Process with LangGraph
-                display.user_message(user_input)
-                display._streamed = False  # Reset streaming flag each turn
-                display._last_streamed_text = ""
-                display.show_thinking()
-
-                try:
-                    # P4-1：每轮只传增量（新消息+本回合初始字段）。
-                    # 历史（含 todos）由 checkpointer 携带——实测传全量历史会
-                    # 把旧消息整段复制进 checkpoint（ISSUE-014 多轮版）。
-                    # /rewind 时 config 带 checkpoint_id，从快照分叉重跑。
-                    from ..agent.state import create_turn_increment
-
-                    turn_state = create_turn_increment(
-                        effective_input,
-                        thread_id=self.thread_id,
-                        hook_context="\n\n".join(
-                            part for part in (self._session_hook_context, up_context) if part
-                        ),
-                    )
-                    turn_state = self._apply_task_seed(turn_state)
-
-                    configurable = {"thread_id": self.thread_id}
-                    if self._rewind_configurable is not None:
-                        configurable.update(self._rewind_configurable)
-                        self._rewind_configurable = None
-
-                    # Stop hook 阻断续跑（P5 对齐 Claude Code）：exit 2 /
-                    # decision=block → 原因作为继续指令喂回图，自动再跑一回合。
-                    # 硬顶：单回合只续跑一次（stop_hook_active），防 hook 死循环；
-                    # 续跑回合的 Stop hook 仍触发（payload 带 stop_hook_active=True
-                    # 供 hook 自查），但不再续跑。
-                    stop_hook_active = False
-                    while True:
-                        result = await graph.ainvoke(
-                            turn_state,
-                            config={
-                                "configurable": configurable,
-                                "recursion_limit": 50,
-                            },
+                        raw_cmd = user_input[1:].strip()
+                        display.console.print(f"[dim cyan]$ {_esc(raw_cmd)}[/]")
+                        rc, out = await run_shell_passthrough(raw_cmd)
+                        if out:
+                            display.console.print(_esc(out))
+                        badge = "[green]exit 0[/]" if rc == 0 else f"[red]exit {rc}[/]"
+                        display.console.print(f"[dim]({badge})[/]")
+                        snippet = out[:1500] + ("…" if len(out) > 1500 else "")
+                        self._shell_passthrough_notes.append(
+                            f"$ {raw_cmd} (exit {rc})\n{snippet}".strip()
                         )
+                        self._shell_passthrough_notes = self._shell_passthrough_notes[-2:]
+                        continue
 
-                        from ..agent.state import StopReason
-
-                        self._process_result(result)
-
-                        response_text = self._get_response_text(result)
-                        last_streamed = getattr(display, "_last_streamed_text", "")
-                        # 仅当最终回复确实已完整流式打印过（且不是等待确认的 ToolMessage /
-                        # 异常终止消息）时才跳过，防止多步循环里第 1 步吐过字就吞掉末轮回复。
-                        already_streamed_final = (
-                            display._streamed
-                            and result.get("stop_reason") != StopReason.WAITING_CONFIRMATION
-                            and bool(last_streamed.strip())
-                            and last_streamed.strip() == response_text.strip()
-                        )
-                        if not already_streamed_final:
-                            display.agent_message(response_text)
-
-                        if settings.auto_save_enabled:
-                            self._auto_save_session(settings)
-
-                        # Stop hook：回合结束触发
+                    # 快速追加记忆（收敛批次④C）：写入项目 CLAUDE.md，
+                    # 不进对话、不发给模型（对齐 Claude Code 的 # 快捷记忆）
+                    if user_input.startswith("#") and len(user_input.strip()) > 1:
                         try:
-                            from ..hooks.dispatcher import get_hook_dispatcher
+                            from ..utils.claudemd import append_project_memory
 
-                            stop_reason = result.get("stop_reason")
-                            reason = (
-                                stop_reason.value
-                                if hasattr(stop_reason, "value")
-                                else "task_complete"
-                            )
-                            blocked, hook_reason = await get_hook_dispatcher().dispatch_stop(
-                                reason=reason,
-                                last_message=self._get_response_text(result),
-                                thread_id=self.thread_id,
-                                stop_hook_active=stop_hook_active,
-                            )
-                        except Exception as stop_err:
-                            logger.debug("stop hook failed", error=str(stop_err))
-                            blocked, hook_reason = False, ""
+                            path = append_project_memory(user_input[1:].strip())
+                            display.console.print(f"[green]已记住（{path}）[/]")
+                        except Exception as mem_err:
+                            display.show_error(f"记忆写入失败：{mem_err}")
+                        continue
 
-                        if blocked and not stop_hook_active:
-                            stop_hook_active = True
-                            from rich.markup import escape
+                    # Handle commands
+                    if user_input.startswith("/"):
+                        # MCP prompt 斜杠命令（收敛批次②B）：/mcp__<server>__<prompt>
+                        # 命中即展开注入输入流（对齐 Claude Code）；未命中走原命令流程
+                        try:
+                            from ..mcp.global_tools import expand_mcp_prompt_command
 
+                            expanded = await expand_mcp_prompt_command(user_input.strip())
+                        except Exception:
+                            expanded = None
+                        if expanded:
                             display.console.print(
-                                f"[yellow]Stop hook 阻断回合结束，自动续跑："
-                                f"{escape(hook_reason)}[/]"
+                                f"[dim]已展开 MCP prompt：{user_input.strip()}[/]"
                             )
-                            display._streamed = False
-                            display._last_streamed_text = ""
-                            display.show_thinking()
-                            turn_state = create_turn_increment(
-                                f"Stop hook 阻断回合结束，请继续完成任务：{hook_reason}",
-                                thread_id=self.thread_id,
-                            )
-                            continue
-                        break
+                            user_input = expanded
+                        else:
+                            handled = await self._handle_command(user_input.strip())
+                            if handled:
+                                continue
 
-                except Exception as e:
-                    from rich.markup import escape
+                    # Check for path confirmation response (fallback when inline handler absent)
+                    user_lower = user_input.strip().lower()
+                    if user_lower in ("yes", "y", "确认", "同意"):
+                        if self.pending_confirmation_path:
+                            from ..utils.confirmations import route_confirmation_key
+                            from ..utils.safety import approve_path
 
-                    from mini_claude.monitoring.health import classify_model_error
+                            key = self.pending_confirmation_path
+                            if not route_confirmation_key(key):
+                                approve_path(key)
+                            display.console.print(f"[green]OK {key}[/]")
+                            self.pending_confirmation_path = None
+                            user_input = "请继续执行之前的任务"
 
-                    display.show_error(str(e))
-                    # P1-7：LLM 失败给中文下一步，不只甩原文。
+                    # 展开用户输入中的 @文件 / @图片 引用（经 SafetyChecker 拦截敏感文件）
+                    from .completer import expand_file_mentions
+                    from ..llm.provider import build_multimodal_user_content
+
+                    effective_input, attached_files, attached_images = expand_file_mentions(
+                        user_input, settings.workspace_root
+                    )
+                    if attached_files:
+                        display.console.print(f"[dim]已附带文件: {', '.join(attached_files)}[/]")
+                    if attached_images:
+                        display.console.print(
+                            f"[dim]已附带图片: {', '.join(__import__('os').path.basename(p) for p in attached_images)}[/]"
+                        )
+
+                    # 合并最近一次 !shell 直通输出（一次性消费，方便用户紧接追问报错）
+                    if self._shell_passthrough_notes:
+                        shell_ctx = "\n\n".join(self._shell_passthrough_notes)
+                        effective_input = (
+                            f"<recent_user_shell>\n{shell_ctx}\n</recent_user_shell>\n\n"
+                            + effective_input
+                        )
+                        self._shell_passthrough_notes.clear()
+
+                    # Inject active skill if set
+                    if self._active_skill is not None:
+                        skill = self._active_skill
+                        args = self._active_skill_args
+                        skill_context = f"\n\n[Skill: {skill.name}]\n{skill.body}\n[/Skill]"
+                        if args:
+                            skill_context += f"\n\nUser arguments: {args}"
+                        effective_input = f"{effective_input}{skill_context}"
+                        self._active_skill = None
+                        self._active_skill_args = ""
+
+                    msg_content = (
+                        build_multimodal_user_content(effective_input, attached_images)
+                        if attached_images
+                        else None
+                    )
+
+                    # auto-compact（收敛批次②）：回合前预算检查，超限即压缩落盘
+                    await self._maybe_auto_compact(graph)
+
+                    # UserPromptSubmit hook（P5 对齐）
                     try:
-                        hint = classify_model_error(str(e))
-                        if hint:
-                            display.console.print(f"[yellow]下一步：{escape(hint)}[/]")
-                    except Exception:
-                        pass
+                        from ..hooks.dispatcher import get_hook_dispatcher
 
-            except KeyboardInterrupt:
-                display.console.print("\n[dim]Interrupted. Press Ctrl+D to exit.[/]")
-                continue
-            except EOFError:
-                display.console.print("\n[dim]Goodbye![/]")
-                self.running = False
-                if self._profile_manager and __import__("os").path.isfile(
-                    self._profile_manager.get_profile_path()
-                ):
-                    self._save_profile()
-                break
-            except Exception as e:
-                display.show_error(str(e))
-                continue
+                        (
+                            up_blocked,
+                            up_reason,
+                            up_context,
+                        ) = await get_hook_dispatcher().dispatch_user_prompt_submit(
+                            user_input, thread_id=self.thread_id
+                        )
+                    except Exception as up_err:
+                        logger.debug("user prompt submit hook failed", error=str(up_err))
+                        up_blocked, up_reason, up_context = False, "", ""
+                    if up_blocked:
+                        display.show_error(f"输入被 UserPromptSubmit hook 拦截：{up_reason}")
+                        continue
+
+                    # Process with LangGraph
+                    display.user_message(user_input)
+                    display._streamed = False  # Reset streaming flag each turn
+                    display._last_streamed_text = ""
+                    display.show_thinking()
+
+                    try:
+                        from ..agent.state import create_turn_increment
+
+                        turn_state = create_turn_increment(
+                            effective_input,
+                            thread_id=self.thread_id,
+                            hook_context="\n\n".join(
+                                part for part in (self._session_hook_context, up_context) if part
+                            ),
+                            message_content=msg_content,
+                        )
+                        turn_state = self._apply_task_seed(turn_state)
+
+                        configurable = {"thread_id": self.thread_id}
+                        if self._rewind_configurable is not None:
+                            configurable.update(self._rewind_configurable)
+                            self._rewind_configurable = None
+
+                        stop_hook_active = False
+                        while True:
+                            turn_task = __import__("asyncio").create_task(
+                                graph.ainvoke(
+                                    turn_state,
+                                    config={
+                                        "configurable": configurable,
+                                        "recursion_limit": 50,
+                                    },
+                                )
+                            )
+                            try:
+                                result = await turn_task
+                            except (KeyboardInterrupt, __import__("asyncio").CancelledError):
+                                if not turn_task.done():
+                                    turn_task.cancel()
+                                    try:
+                                        await turn_task
+                                    except BaseException:
+                                        pass
+                                display.end_stream()
+                                display.console.print(
+                                    "\n[yellow]已中断当前回合（会话历史与上下文已保留）。[/]"
+                                )
+                                break
+
+                            from ..agent.state import StopReason
+
+                            self._process_result(result)
+
+                            response_text = self._get_response_text(result)
+                            last_streamed = getattr(display, "_last_streamed_text", "")
+                            already_streamed_final = (
+                                display._streamed
+                                and result.get("stop_reason") != StopReason.WAITING_CONFIRMATION
+                                and bool(last_streamed.strip())
+                                and last_streamed.strip() == response_text.strip()
+                            )
+                            if not already_streamed_final:
+                                display.agent_message(response_text)
+
+                            if settings.auto_save_enabled:
+                                self._auto_save_session(settings)
+
+                            # Stop hook：回合结束触发
+                            try:
+                                from ..hooks.dispatcher import get_hook_dispatcher
+
+                                stop_reason = result.get("stop_reason")
+                                reason = (
+                                    stop_reason.value
+                                    if hasattr(stop_reason, "value")
+                                    else "task_complete"
+                                )
+                                blocked, hook_reason = await get_hook_dispatcher().dispatch_stop(
+                                    reason=reason,
+                                    last_message=self._get_response_text(result),
+                                    thread_id=self.thread_id,
+                                    stop_hook_active=stop_hook_active,
+                                )
+                            except Exception as stop_err:
+                                logger.debug("stop hook failed", error=str(stop_err))
+                                blocked, hook_reason = False, ""
+
+                            if blocked and not stop_hook_active:
+                                stop_hook_active = True
+                                from rich.markup import escape
+
+                                display.console.print(
+                                    f"[yellow]Stop hook 阻断回合结束，自动续跑："
+                                    f"{escape(hook_reason)}[/]"
+                                )
+                                display._streamed = False
+                                display._last_streamed_text = ""
+                                display.show_thinking()
+                                turn_state = create_turn_increment(
+                                    f"Stop hook 阻断回合结束，请继续完成任务：{hook_reason}",
+                                    thread_id=self.thread_id,
+                                )
+                                continue
+                            break
+
+                    except Exception as e:
+                        from rich.markup import escape
+
+                        from mini_claude.monitoring.health import classify_model_error
+
+                        display.show_error(str(e))
+                        try:
+                            hint = classify_model_error(str(e))
+                            if hint:
+                                display.console.print(f"[yellow]下一步：{escape(hint)}[/]")
+                        except Exception:
+                            pass
+
+                except KeyboardInterrupt:
+                    display.console.print("\n[dim]Interrupted. Press Ctrl+D to exit.[/]")
+                    continue
+                except EOFError:
+                    display.console.print("\n[dim]Goodbye![/]")
+                    self.running = False
+                    if self._profile_manager and __import__("os").path.isfile(
+                        self._profile_manager.get_profile_path()
+                    ):
+                        self._save_profile()
+                    break
+                except Exception as e:
+                    display.show_error(str(e))
+                    continue
+        finally:
+            reset_inline_approval_handler(approval_token)
 
     def _process_result(self, result: dict) -> None:
         """Process graph result and update state."""

@@ -87,20 +87,53 @@ class SuggestionDisplay:
             self.show_suggestion(suggestion)
 
 
+_WINDOWS_UTF8_CONFIGURED = False
+
+
+def _ensure_windows_utf8_stdio() -> None:
+    """安全配置 Windows 终端 UTF-8 输出（使用 reconfigure 原地切换，避免重复包裹 TextIOWrapper 导致 GC 关闭底层 buffer）。"""
+    global _WINDOWS_UTF8_CONFIGURED
+    if _WINDOWS_UTF8_CONFIGURED or sys.platform != "win32" or "pytest" in sys.modules:
+        return
+    _WINDOWS_UTF8_CONFIGURED = True
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+                continue
+            except Exception:
+                pass
+        buf = getattr(stream, "buffer", None)
+        if buf is not None and not getattr(buf, "closed", False):
+            try:
+                setattr(
+                    sys,
+                    stream_name,
+                    io.TextIOWrapper(buf, encoding="utf-8", errors="replace"),
+                )
+            except Exception:
+                pass
+
+
 class AgentDisplay:
     """Rich-based display for agent interactions."""
 
     def __init__(self):
-        # Force UTF-8 encoding for Windows (skip in test environment)
-        if sys.platform == "win32" and "pytest" not in sys.modules:
-            sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-            sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
+        _ensure_windows_utf8_stdio()
         self.console = Console()
         self._streaming_text = ""
         self._last_streamed_text = ""
         self._is_streaming = False
         self._is_streaming_tool = False
+        self._is_streaming_reasoning = False
+        self._tool_args_chars = 0
+        self._tool_args_truncated = False
         self._streamed = False  # Whether streaming text output was used in current turn
+        self._quiet = False  # True in --json / programmatic mode to suppress visual panels
         self._suggestion_display = SuggestionDisplay(self.console)
 
     def welcome(self):
@@ -131,6 +164,12 @@ class AgentDisplay:
 
     def start_stream(self):
         """Start streaming output."""
+        if self._quiet:
+            return
+        if self._is_streaming_reasoning:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            self._is_streaming_reasoning = False
         self._streaming_text = ""
         self._last_streamed_text = ""
         self._is_streaming = True
@@ -138,8 +177,23 @@ class AgentDisplay:
         self._streamed = True
         self.console.print("\n[bold blue]Assistant:[/] ", end="")
 
+    def stream_reasoning(self, token: str):
+        """Stream model thinking/reasoning tokens in muted style."""
+        if self._quiet or not token:
+            return
+        if not self._is_streaming_reasoning:
+            self._is_streaming_reasoning = True
+            self.console.print("\n[dim italic][Thinking] ", end="")
+        self.console.print(f"[dim italic]{escape(token)}[/]", end="", highlight=False)
+
     def stream_token(self, token: str):
         """Stream a single token."""
+        if self._quiet:
+            return
+        if self._is_streaming_reasoning:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            self._is_streaming_reasoning = False
         if not self._is_streaming or self._is_streaming_tool:
             if self._is_streaming_tool:
                 sys.stdout.write(")\n")
@@ -153,11 +207,22 @@ class AgentDisplay:
 
     def end_stream(self):
         """End streaming output."""
+        if self._quiet:
+            self._is_streaming = False
+            self._is_streaming_tool = False
+            self._is_streaming_reasoning = False
+            return
+        if self._is_streaming_reasoning:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            self._is_streaming_reasoning = False
         if self._is_streaming_tool:
             sys.stdout.write(")\n")
             sys.stdout.flush()
             self._is_streaming_tool = False
             self._is_streaming = False
+            self._tool_args_chars = 0
+            self._tool_args_truncated = False
         elif self._is_streaming:
             print()  # New line after streaming
             self._is_streaming = False
@@ -166,6 +231,12 @@ class AgentDisplay:
 
     def show_tool_call_start(self, tool_name: str):
         """Display tool call start (for streaming)."""
+        if self._quiet:
+            return
+        if self._is_streaming_reasoning:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            self._is_streaming_reasoning = False
         if self._is_streaming_tool:
             sys.stdout.write(")")
         elif self._is_streaming:
@@ -173,15 +244,102 @@ class AgentDisplay:
         self._streaming_text = ""
         self._is_streaming = True
         self._is_streaming_tool = True
+        self._tool_args_chars = 0
+        self._tool_args_truncated = False
         self._current_tool = tool_name
         # Use sys.stdout for immediate output on Windows
         sys.stdout.write(f"\n[tool] {tool_name}(")
         sys.stdout.flush()
 
     def stream_tool_args(self, args_chunk: str):
-        """Stream tool arguments (code content)."""
-        sys.stdout.write(args_chunk)
+        """Stream tool arguments with a clean terminal length cap to avoid JSON walls."""
+        if self._quiet:
+            return
+        max_preview = 180
+        if self._tool_args_truncated:
+            return
+        remaining = max_preview - self._tool_args_chars
+        if len(args_chunk) <= remaining:
+            sys.stdout.write(args_chunk)
+            self._tool_args_chars += len(args_chunk)
+        else:
+            if remaining > 0:
+                sys.stdout.write(args_chunk[:remaining])
+            sys.stdout.write("…")
+            self._tool_args_chars = max_preview
+            self._tool_args_truncated = True
         sys.stdout.flush()
+
+    def show_diff(
+        self,
+        path: str,
+        old_content: str = None,
+        new_content: str = "",
+        max_lines: int = 36,
+    ) -> None:
+        """Render a compact colored unified diff after edit_file/write_file."""
+        if self._quiet:
+            return
+        import difflib
+        import os
+
+        old_lines = (old_content or "").splitlines()
+        new_lines = (new_content or "").splitlines()
+        is_new = old_content is None
+
+        if is_new:
+            added = len(new_lines)
+            removed = 0
+            diff_lines = [f"+{ln}" for ln in new_lines[:max_lines]]
+            omitted = max(0, len(new_lines) - max_lines)
+            title_badge = (
+                f"[bold green]Created[/] {escape(os.path.basename(path))} [green]+{added}[/]"
+            )
+        else:
+            raw_diff = list(
+                difflib.unified_diff(
+                    old_lines,
+                    new_lines,
+                    fromfile=f"a/{os.path.basename(path)}",
+                    tofile=f"b/{os.path.basename(path)}",
+                    lineterm="",
+                    n=2,
+                )
+            )
+            if not raw_diff:
+                return
+            body = raw_diff[2:]  # 去掉 --- / +++ 头两行
+            added = sum(1 for ln in body if ln.startswith("+") and not ln.startswith("+++"))
+            removed = sum(1 for ln in body if ln.startswith("-") and not ln.startswith("---"))
+            diff_lines = body[:max_lines]
+            omitted = max(0, len(body) - max_lines)
+            title_badge = (
+                f"[bold cyan]Updated[/] {escape(os.path.basename(path))} "
+                f"[green]+{added}[/] [red]-{removed}[/]"
+            )
+
+        rendered: List[str] = []
+        for ln in diff_lines:
+            safe_ln = escape(ln)
+            if ln.startswith("@@"):
+                rendered.append(f"[cyan]{safe_ln}[/]")
+            elif ln.startswith("+"):
+                rendered.append(f"[green]{safe_ln}[/]")
+            elif ln.startswith("-"):
+                rendered.append(f"[red]{safe_ln}[/]")
+            else:
+                rendered.append(f"[dim]{safe_ln}[/]")
+        if omitted > 0:
+            rendered.append(f"[dim]… (+{omitted} more lines)[/]")
+
+        self.console.print(
+            Panel(
+                "\n".join(rendered) if rendered else "[dim](empty file)[/]",
+                title=title_badge,
+                border_style="dim",
+                padding=(0, 1),
+            )
+        )
 
     def show_tool_call(self, tool_name: str, params: dict):
         """Display tool call."""

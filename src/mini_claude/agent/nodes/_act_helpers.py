@@ -90,6 +90,20 @@ async def handle_token_budget(
     need_compress = not budget_check["ok"] or budget_check.get("action") == "warn"
 
     if need_compress:
+        # Stage 1：零成本 Micro-Compact——先折叠早期超长工具输出，若已回落预算内则跳过昂贵摘要
+        from ...utils.micro_compact import micro_compact_messages
+
+        mc_litellm, saved_chars = micro_compact_messages(litellm_messages)
+        if saved_chars > 0:
+            litellm_messages = mc_litellm
+            logger.info("act_node: micro-compact saved chars", saved_chars=saved_chars)
+            budget_check = token_counter.check_budget(
+                litellm_messages,
+                reserved_output=settings.token_reserved_output,
+            )
+            need_compress = not budget_check["ok"] or budget_check.get("action") == "warn"
+
+    if need_compress:
         stats = budget_check.get("stats", {})
         usage_percent = stats.get("usage_percent", 0)
 
@@ -156,10 +170,42 @@ async def handle_token_budget(
     return messages, litellm_messages
 
 
+def _keep_recent_langchain_messages(messages: List, keep_last: int) -> List:
+    """安全保留最近若干条 LangChain 消息：
+    - 仅保留前置 SystemMessage（不把第 1 轮 HumanMessage 误当系统消息留下）；
+    - 必须保留最近一条 HumanMessage（防止当前回合指令丢失）；
+    - 不在带 tool_calls 的 AIMessage 与 ToolMessage 之间切断。
+    """
+    if not messages:
+        return []
+    sys_end = 0
+    while sys_end < len(messages) and isinstance(messages[sys_end], SystemMessage):
+        sys_end += 1
+    sys_prefix = messages[:sys_end]
+    rest = messages[sys_end:]
+    if not rest:
+        return sys_prefix
+
+    tail_start = max(0, len(rest) - max(keep_last, 1))
+    last_human_idx = None
+    for idx in range(len(rest) - 1, -1, -1):
+        if isinstance(rest[idx], HumanMessage):
+            last_human_idx = idx
+            break
+    if last_human_idx is not None and tail_start > last_human_idx:
+        tail_start = last_human_idx
+
+    while tail_start > 0 and isinstance(rest[tail_start], ToolMessage):
+        tail_start -= 1
+    while tail_start < len(rest) and isinstance(rest[tail_start], ToolMessage):
+        tail_start += 1
+
+    return sys_prefix + rest[tail_start:]
+
+
 def _sync_messages_after_summary(messages: List, litellm_messages: List[Dict]) -> List:
     """Sync LangChain messages with summarized LiteLLM messages."""
     if len(litellm_messages) < len(messages):
-        # Find the summary message position
         summary_idx = None
         for i, msg in enumerate(litellm_messages):
             if msg.get("role") == "assistant" and "[历史对话摘要]" in msg.get("content", ""):
@@ -167,56 +213,30 @@ def _sync_messages_after_summary(messages: List, litellm_messages: List[Dict]) -
                 break
 
         if summary_idx is not None:
-            # Rebuild messages: system + summary + last few
-            new_messages = []
-            # System message
-            if messages and isinstance(messages[0], SystemMessage):
-                new_messages.append(messages[0])
-            # Summary as AI message
+            sys_end = 0
+            while sys_end < len(messages) and isinstance(messages[sys_end], SystemMessage):
+                sys_end += 1
+            new_messages = list(messages[:sys_end])
             new_messages.append(AIMessage(content=litellm_messages[summary_idx]["content"]))
-            # Last few messages
             keep_last = len(litellm_messages) - summary_idx - 1
-            if keep_last > 0 and len(messages) > keep_last:
-                new_messages.extend(messages[-keep_last:])
+            tail = _keep_recent_langchain_messages(messages[sys_end:], keep_last)
+            new_messages.extend(tail)
             return new_messages
-        else:
-            # Fallback to truncate
-            keep_first = 1
-            keep_last = 4
-            if len(messages) > keep_first + keep_last:
-                return messages[:keep_first] + messages[-keep_last:]
+        return _keep_recent_langchain_messages(messages, keep_last=4)
     return messages
 
 
 def _truncate_messages(
     messages: List, litellm_messages: List[Dict], token_counter
 ) -> Tuple[List, List[Dict]]:
-    """Truncate messages to fit within budget.
-
-    Uses token-based truncation for litellm_messages (authoritative),
-    then synchronizes messages to match the same count.
-    """
+    """Truncate messages to fit within budget while preserving active user turn."""
     truncated = token_counter.truncate_messages(litellm_messages)
 
-    # Synchronize messages to match truncated litellm_messages length
+    non_sys_count = sum(1 for m in truncated if m.get("role") != "system")
     if len(truncated) < len(litellm_messages):
-        # Token truncation removed some messages - sync messages accordingly
-        target_len = len(truncated)
-        if len(messages) > target_len:
-            # Keep first (system) + last (recent) to match target length
-            keep_first = min(1, target_len)
-            keep_last = max(target_len - keep_first, 0)
-            messages = (
-                messages[:keep_first] + messages[-keep_last:]
-                if keep_last > 0
-                else messages[:keep_first]
-            )
+        messages = _keep_recent_langchain_messages(messages, keep_last=max(non_sys_count, 1))
     else:
-        # No token truncation happened, apply position-based truncation as before
-        keep_first = 1  # System message
-        keep_last = 4  # Recent context
-        if len(messages) > keep_first + keep_last:
-            messages = messages[:keep_first] + messages[-keep_last:]
+        messages = _keep_recent_langchain_messages(messages, keep_last=4)
 
     return messages, truncated
 
@@ -413,6 +433,111 @@ async def execute_single_tool(
             )
             return new_messages, None
 
+    async def _try_inline_approval(
+        kind: str,
+        confirmation_key: str,
+        summary: str,
+        detail: str = "",
+    ) -> Optional[Tuple[List, Optional[Dict]]]:
+        """若当前处于交互式 REPL 且安装了原地审批处理器，现场询问并立即重试或回流拒绝理由。
+
+        返回 None 表示未安装原地处理器，调用方继续走传统 WAITING_CONFIRMATION 挂起通道。
+        """
+        from ...cli.approval import ApprovalRequest, get_inline_approval_handler
+        from ...utils.confirmations import (
+            approve_confirmation_permanently,
+            temporary_approval_scope,
+        )
+
+        handler = get_inline_approval_handler()
+        if handler is None:
+            return None
+
+        decision = await handler(
+            ApprovalRequest(
+                kind=kind,
+                tool_name=tool_name,
+                confirmation_key=confirmation_key,
+                summary=summary,
+                detail=detail,
+            )
+        )
+        if decision.action == "deny":
+            reason_note = f"（用户说明：{decision.reason}）" if decision.reason else ""
+            new_messages.append(
+                ToolMessage(
+                    content=f"用户拒绝了本次 {tool_name} 操作{reason_note}。请调整方案或向用户说明替代做法。",
+                    name=tool_name,
+                    tool_call_id=tool_call_id,
+                    status="error",
+                )
+            )
+            metrics_collector.record_tool_call(tool_name, success=False)
+            return new_messages, None
+
+        try:
+            if decision.action == "allow_session":
+                approve_confirmation_permanently(confirmation_key)
+                if kind == "plan":
+                    new_messages.append(
+                        ToolMessage(
+                            content="用户已批准计划，会话已切入执行模式（accept_edits），请按计划立即开始实施。",
+                            name=tool_name,
+                            tool_call_id=tool_call_id,
+                            status="success",
+                        )
+                    )
+                    metrics_collector.record_tool_call(tool_name, success=True)
+                    return new_messages, None
+                with trace_tool_call(tool_name, tool_args):
+                    retry_result = await execute_tool(tool_name, tool_args)
+            else:
+                if kind == "plan":
+                    approve_confirmation_permanently(confirmation_key)
+                    new_messages.append(
+                        ToolMessage(
+                            content="用户已批准计划，会话已切入执行模式（accept_edits），请按计划立即开始实施。",
+                            name=tool_name,
+                            tool_call_id=tool_call_id,
+                            status="success",
+                        )
+                    )
+                    metrics_collector.record_tool_call(tool_name, success=True)
+                    return new_messages, None
+                with temporary_approval_scope(confirmation_key):
+                    with trace_tool_call(tool_name, tool_args):
+                        retry_result = await execute_tool(tool_name, tool_args)
+
+            degr_manager.tool.record_success(tool_name)
+            metrics_collector.record_tool_call(tool_name, success=True)
+            new_messages.append(
+                ToolMessage(
+                    content=clip_tool_result(
+                        str(retry_result), spill_to_file=True, tool_name=tool_name
+                    ),
+                    name=tool_name,
+                    tool_call_id=tool_call_id,
+                    status="success",
+                )
+            )
+            return new_messages, None
+        except Exception as retry_err:
+            logger.warning(
+                "Inline-approved tool execution failed",
+                tool_name=tool_name,
+                error=str(retry_err),
+            )
+            metrics_collector.record_tool_call(tool_name, success=False)
+            new_messages.append(
+                ToolMessage(
+                    content=f"Tool {tool_name} 确认后执行失败: {retry_err}",
+                    name=tool_name,
+                    tool_call_id=tool_call_id,
+                    status="error",
+                )
+            )
+            return new_messages, None
+
     try:
         # Trace tool execution
         with trace_tool_call(tool_name, tool_args):
@@ -428,7 +553,7 @@ async def execute_single_tool(
 
         new_messages.append(
             ToolMessage(
-                content=clip_tool_result(str(result)),
+                content=clip_tool_result(str(result), spill_to_file=True, tool_name=tool_name),
                 name=tool_name,
                 tool_call_id=tool_call_id,
                 status="success",
@@ -437,6 +562,15 @@ async def execute_single_tool(
         return new_messages, None
 
     except PathConfirmationRequired as e:
+        inline = await _try_inline_approval(
+            kind="path",
+            confirmation_key=e.path,
+            summary=f"访问工作区外路径：{e.path}",
+            detail=e.reason,
+        )
+        if inline is not None:
+            return inline
+
         # Path requires user confirmation
         from ._shared import StopReason
 
@@ -455,9 +589,16 @@ async def execute_single_tool(
         }
 
     except McpConfirmationRequired as e:
+        inline = await _try_inline_approval(
+            kind="mcp",
+            confirmation_key=f"mcp:{e.server}:{e.tool}",
+            summary=f"调用 MCP 工具：{e.server}/{e.tool}",
+            detail=f"参数：{json.dumps(tool_args, ensure_ascii=False)[:400]}",
+        )
+        if inline is not None:
+            return inline
+
         # MCP 工具未放行：复用路径确认的状态机通道（P2）。
-        # pending_confirmation_path 存 mcp:<server>:<tool>，REPL 'yes' 分支
-        # 经 approve_confirmation_key 放行。
         from ._shared import StopReason
 
         logger.debug("MCP confirmation required", server=e.server, tool=e.tool)
@@ -479,6 +620,15 @@ async def execute_single_tool(
         }
 
     except PermissionAskRequired as e:
+        inline = await _try_inline_approval(
+            kind="permission",
+            confirmation_key=f"perm:{e.tool}:{e.arg}",
+            summary=f"{e.tool}({e.arg})" if e.arg else e.tool,
+            detail="命中权限确认规则（confirm/ask），需批准后继续执行。",
+        )
+        if inline is not None:
+            return inline
+
         # 权限裁决为 ask（P3-2）：同一确认通道，键 perm:<tool>:<arg>。
         from ._shared import StopReason
 
@@ -502,6 +652,15 @@ async def execute_single_tool(
         }
 
     except PlanApprovalRequired as e:
+        inline = await _try_inline_approval(
+            kind="plan",
+            confirmation_key="plan",
+            summary="执行计划审批（exit_plan_mode）",
+            detail=e.plan[:2000] + ("…" if len(e.plan) > 2000 else ""),
+        )
+        if inline is not None:
+            return inline
+
         # plan 审批（收敛批次③C）：同一确认通道，键 "plan"；用户 yes 后
         # route_confirmation_key 切到 accept_edits，模型随即执行已批准的计划
         from ._shared import StopReason

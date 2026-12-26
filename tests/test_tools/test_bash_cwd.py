@@ -91,6 +91,8 @@ async def test_background_prefix_without_capture(tmp_path, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr(asyncio, "create_subprocess_shell", fake_create_subprocess_shell)
+    monkeypatch.setattr(bash_mod, "_background_processes", {})
+    monkeypatch.setattr(bash_mod, "_background_outputs", {})
 
     set_session_cwd(str(tmp_path))
     from mini_claude.tools.bash import RunBackgroundTool
