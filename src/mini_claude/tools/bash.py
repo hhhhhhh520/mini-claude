@@ -1,6 +1,7 @@
 """Command execution tools."""
 
 import asyncio
+import locale
 import os
 import tempfile
 import uuid
@@ -151,6 +152,114 @@ def _wrap_cwd_capture(command: str, token: Optional[str] = None) -> Tuple[str, O
     return f"{command}; _mc_rc=$?; echo {_CWD_SENTINEL}$PWD; exit $_mc_rc", None
 
 
+def _fallback_encodings() -> List[str]:
+    """返回非 UTF-8 时的本地回退编码顺序（Windows 优先系统代码页/GB18030）。"""
+    candidates: List[str] = []
+    seen = set()
+
+    def _add(enc: Optional[str]) -> None:
+        if not enc:
+            return
+        norm = enc.strip().lower().replace("_", "-")
+        if not norm or norm in ("utf-8", "utf8", "utf-8-sig") or norm in seen:
+            return
+        seen.add(norm)
+        candidates.append(enc)
+
+    _add(locale.getpreferredencoding(False))
+    _add("gb18030")
+    _add("gbk")
+    if os.name == "nt":
+        _add("mbcs")
+    return candidates
+
+
+def _decode_single_chunk(data: bytes, candidates: List[str]) -> str:
+    """对单个字节块按严格 UTF-8 → 严格本地编码 → 最小替换符回退解码。"""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    for enc in candidates:
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    utf8_text = data.decode("utf-8", errors="replace")
+    best_text = utf8_text
+    best_bad = utf8_text.count("\ufffd")
+    for enc in candidates:
+        try:
+            cand_text = data.decode(enc, errors="replace")
+        except LookupError:
+            continue
+        cand_bad = cand_text.count("\ufffd")
+        if cand_bad < best_bad:
+            best_text = cand_text
+            best_bad = cand_bad
+    return best_text
+
+
+def decode_subprocess_output(data: bytes, *, may_start_mid_char: bool = False) -> str:
+    """解码子进程字节输出：严格 UTF-8 优先，失败自动回退 GBK/系统编码。
+
+    解决 Windows `cmd.exe`（`dir`、报错信息、中文文件名等）默认输出 GBK 却被写死 UTF-8
+    解码成乱码的问题，同时保证纯 UTF-8 输出（Python/Git/pytest）零损耗透传。
+    """
+    if not data:
+        return ""
+
+    utf8_data = data
+    if may_start_mid_char:
+        # 尾部切片读取（如 task_output tail_bytes）可能落在多字节 UTF-8 字符中间，
+        # 跳过最多 3 个孤立续字节（0x80..0xBF）再试严格 UTF-8，避免合法 UTF-8 误回退 GBK。
+        skip = 0
+        while skip < 3 and skip < len(utf8_data) and 0x80 <= utf8_data[skip] <= 0xBF:
+            skip += 1
+        utf8_data = utf8_data[skip:]
+
+    try:
+        return utf8_data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    candidates = _fallback_encodings()
+    for enc in candidates:
+        try:
+            return data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+
+    # 混合编码或含二进制噪点时逐行解码
+    lines = data.splitlines(keepends=True)
+    if len(lines) > 1:
+        return "".join(_decode_single_chunk(line, candidates) for line in lines)
+    return _decode_single_chunk(data, candidates)
+
+
+def _decode_windows_path_bytes(raw: bytes) -> Optional[str]:
+    """解码 Windows cmd `cd > file` 写出的路径字节（优先命中真实存在的目录，兼容中文路径）。"""
+    if not raw:
+        return None
+    utf8_val: Optional[str] = None
+    try:
+        utf8_val = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        pass
+    if utf8_val and os.path.isdir(utf8_val):
+        return utf8_val
+    for enc in _fallback_encodings():
+        try:
+            cand = raw.decode(enc).strip()
+        except (UnicodeDecodeError, LookupError):
+            continue
+        if cand and os.path.isdir(cand):
+            return cand
+    return decode_subprocess_output(raw).strip() or None
+
+
 def _read_cwd_and_rc_files(base: Optional[str]) -> Tuple[Optional[str], Optional[int]]:
     """读取并删除 Windows 侧的 cwd 与退出码临时文件（尽力而为）。"""
     if not base:
@@ -160,14 +269,14 @@ def _read_cwd_and_rc_files(base: Optional[str]) -> Tuple[Optional[str], Optional
     cwd_val: Optional[str] = None
     rc_val: Optional[int] = None
     try:
-        with open(cwd_file, "r", encoding="utf-8", errors="replace") as f:
-            cwd_val = f.read().strip() or None
+        with open(cwd_file, "rb") as f:
+            cwd_val = _decode_windows_path_bytes(f.read())
         os.remove(cwd_file)
     except OSError:
         pass
     try:
-        with open(rc_file, "r", encoding="utf-8", errors="replace") as f:
-            raw_rc = f.read().strip()
+        with open(rc_file, "rb") as f:
+            raw_rc = decode_subprocess_output(f.read()).strip()
         os.remove(rc_file)
         if raw_rc:
             rc_val = int(raw_rc)
@@ -282,12 +391,20 @@ class RunCommandTool(BaseTool):
                 process.kill()
                 _read_cwd_and_rc_files(capture_base)
                 return f"Error: Command timed out after {timeout} seconds"
+            except asyncio.CancelledError:
+                try:
+                    process.kill()
+                    await process.wait()
+                except Exception:
+                    pass
+                _read_cwd_and_rc_files(capture_base)
+                raise
 
             output = []
             if stdout:
-                output.append(stdout.decode("utf-8", errors="replace"))
+                output.append(decode_subprocess_output(stdout))
             if stderr:
-                output.append(f"STDERR:\n{stderr.decode('utf-8', errors='replace')}")
+                output.append(f"STDERR:\n{decode_subprocess_output(stderr)}")
 
             result = "\n".join(output) or "(no output)"
             exit_code = process.returncode
@@ -449,12 +566,13 @@ class TaskOutputTool(BaseTool):
             with open(out_path, "rb") as f:
                 f.seek(0, os.SEEK_END)
                 size = f.tell()
-                f.seek(max(0, size - max(int(tail_bytes), 100)))
+                start_pos = max(0, size - max(int(tail_bytes), 100))
+                f.seek(start_pos)
                 data = f.read()
         except OSError as e:
             return f"Error: 读取输出文件失败：{type(e).__name__}: {e}"
 
-        text = data.decode("utf-8", errors="replace")
+        text = decode_subprocess_output(data, may_start_mid_char=(start_pos > 0))
         running = proc is not None and proc.returncode is None
         header = (
             f"Task {task_id} status: running"

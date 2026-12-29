@@ -107,11 +107,14 @@ def make_repl_approval_handler(prompt_session, display) -> ApprovalHandler:
         else:
             prompt_text = "选择操作 [y=仅本次允许 / a=本会话同类放行 / n=拒绝(可附原因)]: "
 
+        from .interrupt import pause_escape_monitor
+
         try:
-            if prompt_session is not None and hasattr(prompt_session, "prompt_async"):
-                answer = await prompt_session.prompt_async(prompt_text)
-            else:
-                answer = input(prompt_text)
+            with pause_escape_monitor():
+                if prompt_session is not None and hasattr(prompt_session, "prompt_async"):
+                    answer = await prompt_session.prompt_async(prompt_text)
+                else:
+                    answer = input(prompt_text)
         except (KeyboardInterrupt, EOFError):
             return ApprovalDecision(action="deny", reason="用户取消了确认")
 

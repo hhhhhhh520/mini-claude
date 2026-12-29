@@ -866,3 +866,397 @@ class TestUnixCLIEnhancements:
         ans = json.loads(r_max.output)["answer"]
         assert "status: running" not in ans
         assert "最大轮数" in ans and "正在验证测试结果" in ans
+
+    def test_load_environment_reads_user_global_dotenv_without_overriding_cwd_or_env(
+        self, tmp_path, monkeypatch
+    ):
+        """~/.mini-claude/.env 作为用户级全局兜底生效，但不覆盖进程环境变量或项目级 .env。"""
+        from pathlib import Path
+
+        from mini_claude.cli.main import load_environment
+
+        fake_home = tmp_path / "home"
+        (fake_home / ".mini-claude").mkdir(parents=True)
+        (fake_home / ".mini-claude" / ".env").write_text(
+            "DEFAULT_MODEL=openai/spark2_5\n"
+            "OPENAI_BASE_URL=http://127.0.0.1:8012/v1\n"
+            "OPENAI_API_KEY=local-spark\n",
+            encoding="utf-8",
+        )
+        proj = tmp_path / "proj"
+        proj.mkdir()
+
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.chdir(proj)
+        for k in ("DEFAULT_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setattr(settings, "default_model", "deepseek-v4-flash")
+        monkeypatch.setattr(settings, "openai_base_url", None)
+        monkeypatch.setattr(settings, "openai_api_key", None)
+
+        load_environment()
+        assert settings.default_model == "openai/spark2_5"
+        assert settings.openai_base_url == "http://127.0.0.1:8012/v1"
+        assert os.environ.get("OPENAI_API_KEY") == "local-spark"
+
+        # 若项目目录自身有 .env，则项目级优先覆盖用户全局兜底
+        for k in ("DEFAULT_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"):
+            monkeypatch.delenv(k, raising=False)
+        (proj / ".env").write_text("DEFAULT_MODEL=deepseek-chat\n", encoding="utf-8")
+        monkeypatch.setattr(settings, "default_model", "deepseek-v4-flash")
+        load_environment()
+        assert settings.default_model == "deepseek-chat"
+        assert settings.openai_base_url == "http://127.0.0.1:8012/v1"
+
+
+# =============================================================================
+# 7. Windows GBK 解码 / 默认工作区回退 / Esc 急停 / /think 档位 / 会话恢复回显
+# =============================================================================
+
+
+class TestExperienceAndStabilityPolish:
+    @pytest.mark.asyncio
+    async def test_decode_subprocess_output_handles_utf8_gbk_midchar_and_chinese_path(
+        self, tmp_path, monkeypatch
+    ):
+        """严格 UTF-8 优先，GBK 中文无乱码回退，mid-char 切片不误转，中文路径精准命中真实目录。"""
+        from mini_claude.tools import bash as bash_mod
+        from mini_claude.tools.bash import (
+            RunCommandTool,
+            TaskOutputTool,
+            _decode_windows_path_bytes,
+            decode_subprocess_output,
+        )
+
+        # 1) 纯 UTF-8 透传
+        utf8_sample = "测试通过：共 12 个文件"
+        assert decode_subprocess_output(utf8_sample.encode("utf-8")) == utf8_sample
+
+        # 2) 纯 GBK（含之前在 Windows cmd.exe 真实触发 Ŀ¼/ 乱码的经典句子）
+        gbk_sample = (
+            " 驱动器 C 中的卷是 Windows-SSD\r\n"
+            " C:\\Users\\demo 的目录\r\n"
+            "2026/12/26  04:47    <DIR>          文件夹\r\n"
+            "'pwd' 不是内部或外部命令，也不是可运行的程序\r\n"
+        )
+        decoded_gbk = decode_subprocess_output(gbk_sample.encode("gbk"))
+        assert "\ufffd" not in decoded_gbk
+        assert (
+            "的目录" in decoded_gbk
+            and "文件夹" in decoded_gbk
+            and "不是内部或外部命令" in decoded_gbk
+        )
+
+        # 3) tail_bytes 落在多字节 UTF-8 字符中间时，跳过前导续字节仍按 UTF-8 正确解码
+        raw_utf8 = ("前面文字_" + "中文输出测试" * 20).encode("utf-8")
+        # 故意从第二个中文字符的第 2 个续字节切入
+        mid_slice = raw_utf8[raw_utf8.index("中".encode("utf-8")) + 1 :]
+        decoded_mid = decode_subprocess_output(mid_slice, may_start_mid_char=True)
+        assert "文输出测试" in decoded_mid and "\ufffd" not in decoded_mid
+
+        # 4) Windows cmd `cd > file` 写出的含“目录”（GBK 字节恰好合法 UTF-8 Ŀ¼）路径命中真实目录
+        cn_dir = tmp_path / "目录"
+        cn_dir.mkdir()
+        assert _decode_windows_path_bytes(str(cn_dir).encode("gbk")) == str(cn_dir)
+
+        # 5) RunCommandTool & !shell 透传对 GBK 子进程输出零乱码（跨平台 mock 字节流）
+        class _FakeGbkProc:
+            returncode = 0
+
+            async def communicate(self):
+                return (
+                    " C:\\Users\\demo 的目录\r\n文件夹\r\n".encode("gbk"),
+                    "'pwd' 不是内部或外部命令\r\n".encode("gbk"),
+                )
+
+            def kill(self):
+                pass
+
+        async def _fake_shell(*args, **kwargs):
+            return _FakeGbkProc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", _fake_shell)
+        cmd_res = await RunCommandTool().execute("dir")
+        assert "的目录" in cmd_res and "文件夹" in cmd_res and "不是内部或外部命令" in cmd_res
+        assert "\ufffd" not in cmd_res
+
+        rc, shell_out = await run_shell_passthrough("dir")
+        assert rc == 0
+        assert "的目录" in shell_out and "不是内部或外部命令" in shell_out
+        assert "\ufffd" not in shell_out
+
+        # 6) TaskOutputTool 读取 GBK 落盘日志零乱码
+        out_file = tmp_path / "bg_gbk.out"
+        out_file.write_bytes("后台任务输出：中文正常\r\n".encode("gbk"))
+
+        class _DoneProc:
+            returncode = 0
+
+        monkeypatch.setattr(bash_mod, "_background_processes", {"task_gbk": _DoneProc()})
+        monkeypatch.setattr(bash_mod, "_background_outputs", {"task_gbk": str(out_file)})
+        bg_out = await TaskOutputTool().execute("task_gbk")
+        assert "后台任务输出：中文正常" in bg_out and "\ufffd" not in bg_out
+
+    @pytest.mark.asyncio
+    async def test_run_command_kills_subprocess_on_cancel(self, monkeypatch):
+        """按 Esc / Ctrl+C 取消回合时，run_command 必须立即 kill 子进程，不留孤儿进程。"""
+        from mini_claude.tools.bash import RunCommandTool
+
+        state = {"killed": False, "waited": False}
+        started = asyncio.Event()
+
+        class _SlowProc:
+            returncode = None
+
+            async def communicate(self):
+                started.set()
+                await asyncio.sleep(30)
+                return b"", b""
+
+            def kill(self):
+                state["killed"] = True
+                self.returncode = -9
+
+            async def wait(self):
+                state["waited"] = True
+                return -9
+
+        async def _fake_shell(*args, **kwargs):
+            return _SlowProc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", _fake_shell)
+        task = asyncio.create_task(RunCommandTool().execute("echo slow"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert state["killed"] is True and state["waited"] is True
+
+    def test_resolve_cli_workspace_fallback_to_cwd_when_default_missing(
+        self, tmp_path, monkeypatch
+    ):
+        """未传 -w 且默认 ./workspace 不存在时回退 os.getcwd()；存在或显式指定时保持预期。"""
+        from mini_claude.cli import main as main_mod
+        from mini_claude.cli.main import _resolve_cli_workspace
+
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(settings, "workspace_root", str(tmp_path / "workspace"))
+        monkeypatch.setattr(main_mod, "_INITIAL_DEFAULT_WORKSPACE", str(tmp_path / "workspace"))
+
+        # 1) ./workspace 不存在 → 回退真实当前目录
+        assert _resolve_cli_workspace(None) == str(tmp_path)
+
+        # 2) ./workspace 存在 → 沿用 ./workspace
+        ws_dir = tmp_path / "workspace"
+        ws_dir.mkdir()
+        assert _resolve_cli_workspace(None) == str(ws_dir)
+
+        # 3) 显式 -w 永远优先（哪怕目录尚未创建）
+        explicit = tmp_path / "custom_proj"
+        assert _resolve_cli_workspace(str(explicit)) == str(explicit)
+
+        # 4) 环境变量 WORKSPACE_ROOT 优先于默认回退
+        env_dir = tmp_path / "env_proj"
+        monkeypatch.setenv("WORKSPACE_ROOT", str(env_dir))
+        assert _resolve_cli_workspace(None) == str(env_dir)
+
+    @pytest.mark.asyncio
+    async def test_escape_monitor_cancels_turn_respects_pause_and_ignores_arrow_sequences(
+        self, monkeypatch
+    ):
+        """Esc 急停能取消运行中回合、审批弹窗暂停时不抢键、Windows 方向键序列不误触。"""
+        import sys
+        import types
+
+        from mini_claude.cli.interrupt import pause_escape_monitor, watch_task_for_escape
+
+        # 1) 注入式读键：按下 \x1b 立即取消 task 并标记 triggered_by_esc
+        keys = iter([None, "\x1b"])
+
+        async def _slow_turn():
+            await asyncio.sleep(10)
+
+        t1 = asyncio.create_task(_slow_turn())
+        async with watch_task_for_escape(
+            t1, poll_interval=0.01, key_reader=lambda: next(keys, None)
+        ) as mon:
+            with pytest.raises(asyncio.CancelledError):
+                await t1
+        assert mon.triggered_by_esc is True
+
+        # 2) pause_escape_monitor() 期间绝不触发取消
+        pause_called = []
+
+        async def _short_turn():
+            with pause_escape_monitor():
+                await asyncio.sleep(0.05)
+            return "ok"
+
+        t2 = asyncio.create_task(_short_turn())
+
+        def _always_esc():
+            pause_called.append(True)
+            return "\x1b"
+
+        async with watch_task_for_escape(t2, poll_interval=0.01, key_reader=_always_esc) as mon2:
+            res = await t2
+        assert res == "ok"
+        assert mon2.triggered_by_esc is False
+        assert pause_called == []
+
+        # 3) Windows msvcrt 路径：跳过 \xe0H 扫描码和 \x1b[A 方向键，仅独立 \x1b 触发取消
+        buf = list("\xe0H\x1b[A")
+        fake_msvcrt = types.SimpleNamespace(
+            kbhit=lambda: bool(buf),
+            getwch=lambda: buf.pop(0),
+        )
+        monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr("mini_claude.cli.interrupt._is_interactive_stdin", lambda: True)
+
+        async def _turn_then_esc():
+            await asyncio.sleep(0.08)
+            buf.append("\x1b")
+            await asyncio.sleep(10)
+
+        t3 = asyncio.create_task(_turn_then_esc())
+        async with watch_task_for_escape(t3, poll_interval=0.01) as mon3:
+            with pytest.raises(asyncio.CancelledError):
+                await t3
+        assert mon3.triggered_by_esc is True
+
+    @pytest.mark.asyncio
+    async def test_think_command_toolbar_and_provider_kwargs(self, monkeypatch, tmp_path):
+        """/think 命令、状态栏、.env 同步与 LLMProvider chat_template_kwargs 透传及降级回退。"""
+        from pathlib import Path
+
+        from mini_claude.cli.commands.help_handler import HelpCommandHandler
+        from mini_claude.cli.main import load_environment
+        from mini_claude.cli.repl import _render_bottom_toolbar
+        from mini_claude.llm.provider import build_thinking_kwargs
+
+        monkeypatch.setattr(settings, "thinking_level", "auto")
+        monkeypatch.setattr(settings, "openai_base_url", "http://127.0.0.1:8012/v1")
+
+        # 1) build_thinking_kwargs 厂商映射（与 D:\ai-tools\chat.py 一致）
+        assert (
+            build_thinking_kwargs(ModelProvider.OPENAI, "auto", has_custom_openai_base=True) == {}
+        )
+        assert build_thinking_kwargs(ModelProvider.OPENAI, "off", has_custom_openai_base=True) == {
+            "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}
+        }
+        assert build_thinking_kwargs(ModelProvider.OPENAI, "low", has_custom_openai_base=True) == {
+            "extra_body": {
+                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}
+            }
+        }
+        assert build_thinking_kwargs(ModelProvider.CLAUDE, "off") == {
+            "thinking": {"type": "disabled"}
+        }
+        assert build_thinking_kwargs(ModelProvider.CLAUDE, "high") == {"reasoning_effort": "high"}
+        assert build_thinking_kwargs(ModelProvider.OLLAMA, "off") == {
+            "extra_body": {"think": False}
+        }
+
+        # 2) /think 命令切换 + 无效参数校验 + Tab 补全 + 底部状态栏显示
+        handler = HelpCommandHandler()
+        disp = AgentDisplay()
+        ctx_show = CommandContext(session=MagicMock(), command="/think", args="", display=disp)
+        r_show = await handler.handle(ctx_show)
+        assert r_show.handled and "auto" in (r_show.message or "")
+
+        ctx_low = CommandContext(session=MagicMock(), command="/think", args="low", display=disp)
+        r_low = await handler.handle(ctx_low)
+        assert r_low.handled and settings.thinking_level == "low"
+        toolbar = _render_bottom_toolbar()
+        assert "think:low" in toolbar and "Esc中断" in toolbar
+
+        ctx_bad = CommandContext(session=MagicMock(), command="/think", args="ultra", display=disp)
+        r_bad = await handler.handle(ctx_bad)
+        assert r_bad.handled and r_bad.error and settings.thinking_level == "low"
+
+        comp = MiniClaudeCompleter()
+        cands = [c.text for c in comp.get_completions(Document("/th"), None)]
+        assert "/think" in cands
+
+        # 3) LLMProvider.chat_stream_with_tools 透传 extra_body，遇不支持参数自动回退一次
+        seen_kwargs = []
+
+        async def _fake_stream():
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="ok", reasoning_content=None, tool_calls=None)
+                    )
+                ],
+                usage=None,
+            )
+
+        async def _fake_acompletion(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if len(seen_kwargs) == 1:
+                raise RuntimeError("unknown parameter: chat_template_kwargs")
+            return _fake_stream()
+
+        monkeypatch.setattr("mini_claude.llm.provider.acompletion", _fake_acompletion)
+        prov = LLMProvider(model="openai/spark2_5")
+        out = await prov.chat_stream_with_tools(messages=[{"role": "user", "content": "hi"}])
+        assert out["content"] == "ok"
+        assert len(seen_kwargs) == 2
+        assert seen_kwargs[0]["extra_body"] == {
+            "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low"}
+        }
+        assert "extra_body" not in seen_kwargs[1]
+
+        # 4) load_environment 支持从 .env 同步 THINKING_LEVEL
+        fake_home = tmp_path / "home"
+        (fake_home / ".mini-claude").mkdir(parents=True)
+        (fake_home / ".mini-claude" / ".env").write_text("THINKING_LEVEL=off\n", encoding="utf-8")
+        proj = tmp_path / "p"
+        proj.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        monkeypatch.chdir(proj)
+        monkeypatch.delenv("THINKING_LEVEL", raising=False)
+        monkeypatch.setattr(settings, "thinking_level", "auto")
+        load_environment()
+        assert settings.thinking_level == "off"
+
+    @pytest.mark.asyncio
+    async def test_repl_resume_reports_recovered_message_count(self, monkeypatch):
+        """REPL 恢复上次会话后必须回显实际恢复的历史消息条数并同步 session.messages。"""
+        from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+        from rich.console import Console
+
+        from mini_claude.cli.repl import REPLSession, display as repl_display
+
+        captured_console = Console(record=True, width=120)
+        monkeypatch.setattr(repl_display, "console", captured_console)
+
+        class _FakeGraph:
+            def __init__(self, msgs):
+                self._msgs = msgs
+
+            async def aget_state(self, config):
+                return SimpleNamespace(values={"messages": self._msgs})
+
+        session = REPLSession(initial_thread_id="default")
+        graph_with_history = _FakeGraph(
+            [
+                HumanMessage(content="你好"),
+                AIMessage(content="你好！"),
+                ToolMessage(content="ok", tool_call_id="c1", name="list_dir"),
+            ]
+        )
+        count = await session._sync_and_report_resumed_session(graph_with_history)
+        assert count == 3
+        assert len(session.messages) == 2
+        text = captured_console.export_text()
+        assert "已恢复会话" in text and "共 3 条历史消息" in text
+
+        # 空历史线程给出诚实提示而非静默无回显
+        empty_console = Console(record=True, width=120)
+        monkeypatch.setattr(repl_display, "console", empty_console)
+        count_empty = await session._sync_and_report_resumed_session(_FakeGraph([]))
+        assert count_empty == 0
+        assert "暂无历史消息" in empty_console.export_text()

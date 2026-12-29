@@ -5,7 +5,7 @@
 **迷你版 Claude Code** — 工具调用 + 主从多 Agent 并发，在一个 CLI 里跑完整开发循环。
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/Tests-2376%20collected-brightgreen)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-2383%20collected-brightgreen)](tests/)
 [![Tools](https://img.shields.io/badge/Tools-18%20core%20%2F%2031%20total-orange)](#可用工具31个默认精炼暴露18个核心工具)
 [![Models](https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Ollama-green)](#特性)
 
@@ -20,9 +20,9 @@
 - **主Agent + 子Agent隔离协作**：主Agent保持上下文精炼，可通过 `spawn_agent` 派发子Agent执行代码库探索调研或独立文件修改（默认等待并直接带回结论，`wait=false` 支持后台并发 + `get_result` 收集）
 - **文件锁机制**：支持多Agent安全并行开发同一项目，自动检测冲突
 - **多模型支持**：Claude / OpenAI / Gemini / DeepSeek / Ollama 及任意本地 OpenAI 兼容端点（如 `llama-server`）
-- **现代 REPL + Unix CLI 管道**：REPL 内置 `/` 与 `@path` 模糊 Tab 补全、`@file` 内联附文件（拦截 `.env`/密钥文件）、`!cmd` 透传 Shell 并共享 cwd/env、`Alt+Enter` 多行输入、底部实时状态栏、回合中 `Ctrl+C` 优雅取消及 `/diff` `/undo` `/init` `/cost` `/map` 开发快捷命令；CLI 支持 `git diff | mini-claude -p "review"`、`-c/--continue`、`-r/--resume`、`--max-turns`、`--permission-mode`、`--output-format text|json|stream-json` 与 `--image`
+- **现代 REPL + Unix CLI 管道**：REPL 内置 `/` 与 `@path` 模糊 Tab 补全、`@file` 内联附文件（拦截 `.env`/密钥文件）、`!cmd` 透传 Shell 并共享 cwd/env（自动兼容 Windows GBK 中文输出防乱码）、`Alt+Enter` 多行输入、底部实时状态栏（含思考深度档位）、回合中 `Esc` / `Ctrl+C` 紧急取消当前回合不退出 REPL、`/think [off|low|high|auto]` 动态调节思考深度以及 `/diff` `/undo` `/init` `/cost` `/map` 开发快捷命令；未传 `-w` 且默认 `./workspace` 不存在时自动回退当前目录 `os.getcwd()`；CLI 支持 `git diff | mini-claude -p "review"`、`-c/--continue`、`-r/--resume`、`--max-turns`、`--permission-mode`、`--output-format text|json|stream-json` 与 `--image`
 - **分层命令安全 + 权限联动**：硬安全红线（高危破坏、`.env`/`.ssh` 等敏感路径、`python -c`/`node -e`/`find -exec`/禁用模块）在任何模式下均硬拒；Windows/Unix 常用研发命令及安全组合命令（`&&`/`||`/`|`）直接放行；`pip install`、`git push`、重定向等非常规命令自动接入 `PermissionManager` 确认通道（回 `yes` 会话放行）
-- **会话持久化与用户画像**：SQLite checkpoint + 启动时恢复提示，`/save`、`/load`、`/resume` 与 `/reset` 完整同步底层 checkpoint 线程；`/profile` 用户画像（语言、工作流、自定义偏好提示词、默认模型）实时生效并注入系统上下文
+- **会话持久化与用户画像**：SQLite checkpoint + 启动时恢复提示（确认恢复后明确回显已恢复的历史消息条数），`/save`、`/load`、`/resume` 与 `/reset` 完整同步底层 checkpoint 线程；`/profile` 用户画像（语言、工作流、自定义偏好提示词、默认模型）实时生效并注入系统上下文
 - **工具降级**：连续失败 3 次自动跳过工具，10 分钟后自动恢复
 - **Skills 系统**：从 `~/.mini-claude/skills/` 加载 SKILL.md，支持 `/skill` 调用和自动匹配
 - **任务清单**：`todo_write` 维护会话 todo；Task v2（`task_create/update/list/get`）支持多任务、依赖边（防环）与委派——主代理 `task_update(owner=<agent_id>)` 指派、子代理认领推进（对齐 Claude Code Task 系统）；清单**跨会话落盘**（`<工作区>/.mini-claude/tasks.json`，重启新会话自动接续，resume 以 checkpoint 为准）
@@ -34,8 +34,8 @@
 - **上下文压缩**：`/compact [指令]` 手动压缩会话历史（LLM 摘要 + 新线程播种，旧 checkpoint 链保留；自定义指令透传摘要提示词）；**auto-compact** 回合前预算超限自动压缩落盘（`AUTO_COMPACT_ENABLED` 可关，60s 冷却）
 - **多工作目录**：`/add-dir <目录>` 会话级追加工作根（路径校验对所有已注册根放行，保护路径与穿越检查不放松）
 - **后台任务**：`run_background` 输出落盘，`task_output`/`task_kill` 读取与终止（对齐 BashOutput/KillShell）
-- **模型热切换**：`/model <name>` 会话内即时切换（含子代理），`.env` 默认值不动
-- **测试规模**：2376 个测试用例（实测 `--collect-only` 收集数）
+- **模型热切换与思考深度**：`/model <name>` 会话内即时切换（含子代理），`.env` 默认值不动；`/think [off|low|high|auto]` 动态切换思考深度并在状态栏实时可见（适配本地 Spark-X2.6 / `llama-server`、Claude、Ollama 等思考模型）
+- **测试规模**：2383 个测试用例（实测 `--collect-only` 收集数）
 
 ## 安装
 
@@ -73,8 +73,8 @@ mini-claude -w ./my-repo --permission-mode accept_edits
 - **Tab 补全**：输入 `/` 补全斜杠命令，输入 `@` 模糊搜索并补全工作区文件
 - **`@file` / `@image` 内联引用**：如 `解释 @src/app.py 里的鉴权逻辑` 或 `根据 @ui.png 调样式`（自动拦截 `.env`/`.ssh`/`*.pem` 等敏感路径）
 - **`!command` Shell 透传**：如 `!git status`、`!pytest -q`，直接运行并共享会话 `cwd`/环境变量，输出简报带入下一轮对话上下文
-- **快捷交互**：`Alt+Enter` 换行多行输入，`Shift+Tab` 循环切换权限模式（`default` / `accept_edits` / `plan` / `bypass`），生成中按 `Ctrl+C` 仅取消当前回合不退出 REPL
-- **开发命令**：`/diff` 查看本会话文件改动对比，`/undo [all]` 撤销最近一次（或全部）文件编辑，`/init [--force]` 自动扫描技术栈生成 `CLAUDE.md`，`/cost` 查看 Token/缓存命中率/费用明细，`/map [path]` 打印仓库代码符号骨架
+- **快捷交互**：`Alt+Enter` 换行多行输入，`Shift+Tab` 循环切换权限模式（`default` / `accept_edits` / `plan` / `bypass`），生成或执行命令中按 `Esc` 或 `Ctrl+C` 仅中断当前回合不退出 REPL
+- **开发与控制命令**：`/think [off|low|high|auto]` 切换思考深度，`/diff` 查看本会话文件改动对比，`/undo [all]` 撤销最近一次（或全部）文件编辑，`/init [--force]` 自动扫描技术栈生成 `CLAUDE.md`，`/cost` 查看 Token/缓存命中率/费用明细，`/map [path]` 打印仓库代码符号骨架
 
 ### 命令模式与 Unix 管道（Headless `-p`）
 
@@ -257,14 +257,23 @@ pip install -e ".[mcp]"        # 先装 SDK（pin 1.x）
 
 ## 配置
 
-复制 `.env.example` 为 `.env`，配置API密钥：
+配置加载优先级：**进程环境变量 > 当前工作目录 `.env` > 用户级全局 `~/.mini-claude/.env`**（后者作为跨项目默认配置，不覆盖当前项目的 `.env`）。
+
+复制 `.env.example` 为项目 `.env`（或全局 `~/.mini-claude/.env`），配置 API 密钥或本地端点：
 
 ```env
-# DeepSeek (默认)
+# DeepSeek / OpenAI 兼容网关
 OPENAI_API_KEY=your-deepseek-key
 OPENAI_BASE_URL=https://api.deepseek.com
+DEFAULT_MODEL=deepseek-chat
 
-# 或使用其他模型
+# 或使用本地 OpenAI 兼容推理服务（如 llama-server / Ollama）
+# DEFAULT_MODEL=openai/spark2_5
+# OPENAI_BASE_URL=http://127.0.0.1:8012/v1
+# OPENAI_API_KEY=local
+# THINKING_LEVEL=auto  # 可选 auto / off / low / high（REPL 内可用 /think 热切换）
+
+# 或使用其他云端模型
 ANTHROPIC_API_KEY=your-claude-key
 GOOGLE_API_KEY=your-gemini-key
 ```
@@ -289,7 +298,7 @@ GOOGLE_API_KEY=your-gemini-key
 ### 命令执行 (4个)
 | 工具 | 功能 |
 |------|------|
-| `run_command` | 执行Shell命令（默认在 `workspace_root` 起跑、120s 超时上限 600s，`cd` 工作目录与显式 `export`/`set` 环境变量跨调用持久，精确保留真实退出码） |
+| `run_command` | 执行Shell命令（默认在 `workspace_root` 起跑、120s 超时上限 600s，`cd` 工作目录与显式 `export`/`set` 环境变量跨调用持久，自动适配 Windows GBK 中文输出与取消时子进程清理，精确保留真实退出码） |
 | `run_background` | 后台执行长时间命令（输出重定向落盘防管道阻塞） |
 | `task_output` | 读取后台任务输出（对齐 BashOutput，支持 `wait_seconds` 阻塞等待避免空轮询） |
 | `task_kill` | 终止后台任务（对齐 KillShell） |
@@ -358,7 +367,7 @@ mini-claude/
 │   ├── config/       # Pydantic分层配置管理
 │   ├── monitoring/   # 指标、健康检查与 OpenTelemetry 追踪
 │   └── utils/        # 安全分级、文件防覆盖、即时语法诊断、Git/骨架提取、Micro-Compact、文件锁等
-└── tests/            # 测试套件（2376 个用例）
+└── tests/            # 测试套件（2383 个用例）
 ```
 
 ## License

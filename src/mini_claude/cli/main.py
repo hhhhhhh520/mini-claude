@@ -12,6 +12,9 @@ from ..tools import execute_tool
 from .display import display
 from .repl import REPLSession
 
+# 模块首次导入时的默认工作区快照（用于区分“未显式配置”与“外部/测试显式改写 settings.workspace_root”）
+_INITIAL_DEFAULT_WORKSPACE = settings.workspace_root
+
 
 async def _execute_ask_tool(tool_name: str, tool_args: dict) -> str:
     """ask 模式的单工具执行：确认类异常就地翻译成工具错误回流给 LLM。
@@ -57,8 +60,76 @@ def _build_ask_llm(model: Optional[str] = None):
 
 
 def load_environment():
-    """Load environment variables."""
-    load_dotenv()
+    """Load environment variables (process env > cwd .env > ~/.mini-claude/.env)
+    and sync newly loaded LLM settings into the already-instantiated settings singleton.
+    """
+    import os
+    from pathlib import Path
+
+    # 1) 仅加载当前工作目录（cwd）的 .env——不用无参 load_dotenv()，避免 usecwd=False 顺着源码目录错载安装根 .env
+    cwd_env = Path.cwd() / ".env"
+    if cwd_env.is_file():
+        load_dotenv(dotenv_path=cwd_env, override=False)
+    # 2) 用户级全局默认 ~/.mini-claude/.env（仅补缺，对齐 ~/.mini-claude/{CLAUDE.md,settings.json,mcp.json}）
+    user_env = Path.home() / ".mini-claude" / ".env"
+    if user_env.is_file():
+        load_dotenv(dotenv_path=user_env, override=False)
+
+    # settings 单例在模块导入期已构造，这里将新载入的环境变量同步回 settings
+    if os.environ.get("DEFAULT_MODEL"):
+        settings.default_model = os.environ["DEFAULT_MODEL"]
+    if os.environ.get("OPENAI_BASE_URL"):
+        settings.openai_base_url = os.environ["OPENAI_BASE_URL"]
+    if os.environ.get("OPENAI_API_KEY"):
+        settings.openai_api_key = os.environ["OPENAI_API_KEY"]
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        settings.anthropic_api_key = os.environ["ANTHROPIC_API_KEY"]
+    if os.environ.get("GOOGLE_API_KEY"):
+        settings.google_api_key = os.environ["GOOGLE_API_KEY"]
+    if os.environ.get("WORKSPACE_ROOT"):
+        settings.workspace_root = os.path.abspath(os.path.expanduser(os.environ["WORKSPACE_ROOT"]))
+    if os.environ.get("THINKING_LEVEL"):
+        raw_think = os.environ["THINKING_LEVEL"].strip().lower()
+        if raw_think == "default":
+            raw_think = "auto"
+        if raw_think in ("auto", "off", "low", "high"):
+            settings.thinking_level = raw_think
+
+
+def _resolve_cli_workspace(explicit_workspace: Optional[str] = None) -> str:
+    """解析 CLI/REPL 启动时的实际工作区目录。
+
+    优先级：
+    1. 显式传入 `--workspace / -w`；
+    2. 进程环境变量或 `.env` 显式配置的 `WORKSPACE_ROOT`；
+    3. 当前 `settings.workspace_root` 若已被调用方/测试显式改为其他存在的目录，予以保留；
+    4. 默认 `./workspace`：存在则沿用，不存在则自动回退为当前真实目录 `os.getcwd()`
+       （与 Claude Code 一致，避免在无 `./workspace` 子目录的任意目录启动时 `list_dir(".")` 报 WinError 3）。
+    """
+    import os
+
+    if explicit_workspace:
+        return os.path.abspath(os.path.expanduser(explicit_workspace))
+
+    env_ws = os.environ.get("WORKSPACE_ROOT", "").strip()
+    if env_ws:
+        return os.path.abspath(os.path.expanduser(env_ws))
+
+    default_ws = os.path.abspath("./workspace")
+    current_ws = getattr(settings, "workspace_root", "") or ""
+    default_norms = {
+        os.path.normcase(default_ws),
+        os.path.normcase(os.path.abspath(_INITIAL_DEFAULT_WORKSPACE)),
+    }
+    if (
+        current_ws
+        and os.path.isdir(current_ws)
+        and os.path.normcase(os.path.abspath(current_ws)) not in default_norms
+    ):
+        return os.path.abspath(current_ws)
+    if os.path.isdir(default_ws):
+        return default_ws
+    return os.getcwd()
 
 
 def _suppress_third_party_stdout_noise():
@@ -270,20 +341,17 @@ def main(
 ):
     """Mini Claude Code - A multi-agent CLI assistant."""
     load_environment()
+    settings.workspace_root = _resolve_cli_workspace(workspace)
     _suppress_third_party_stdout_noise()
     if debug:
         # ISSUE-017：--debug 不再是死参数——它把日志级别提到 DEBUG
         # （与 repl 里写 settings.workspace_root 同构；init_logging 之前生效）。
-        from mini_claude.config.settings import settings
-
         settings.log_level = "DEBUG"
     init_logging()
     _apply_permission_mode_option(permission_mode)
     if max_turns is not None and max_turns > 0:
-        from mini_claude.config.settings import settings as _s
-
-        _s.max_iterations = min(max_turns, 100)
-        _s.ask_max_tool_rounds = max_turns
+        settings.max_iterations = min(max_turns, 100)
+        settings.ask_max_tool_rounds = max_turns
 
     ctx.ensure_object(dict)
     ctx.obj["model"] = model
@@ -319,12 +387,10 @@ def main(
 def repl(ctx):
     """Start interactive REPL mode."""
     from mini_claude.config.settings import settings
-    import os
 
-    # Update workspace & model from group context (use settings default if not specified)
+    # Update workspace & model from group context (fallback to cwd when default ./workspace absent)
     workspace = (ctx.obj or {}).get("workspace")
-    if workspace:
-        settings.workspace_root = os.path.abspath(workspace)
+    settings.workspace_root = _resolve_cli_workspace(workspace)
 
     selected_model = (ctx.obj or {}).get("model")
     if selected_model:
@@ -417,7 +483,6 @@ def ask(
     load_environment()
 
     from mini_claude.config.settings import settings as _ask_settings
-    import os as _os
 
     effective_format = (
         output_format
@@ -434,10 +499,9 @@ def ask(
         _ask_settings.max_iterations = min(max_turns, 100)
         _ask_settings.ask_max_tool_rounds = max_turns
 
-    # --workspace 与 --model 对 ask（含 --full）统一生效
+    # --workspace 与 --model 对 ask（含 --full）统一生效；未传 -w 且默认 ./workspace 不存在时回退 cwd
     _ask_workspace = (ctx.obj or {}).get("workspace")
-    if _ask_workspace:
-        _ask_settings.workspace_root = _os.path.abspath(_ask_workspace)
+    _ask_settings.workspace_root = _resolve_cli_workspace(_ask_workspace)
 
     effective_model = model or (ctx.obj or {}).get("model")
     if effective_model:

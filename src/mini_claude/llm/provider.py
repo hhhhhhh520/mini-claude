@@ -15,6 +15,79 @@ from .cost import extract_usage_dict
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
 
+_OPTIONAL_REQUEST_KEYS = ("stream_options", "extra_body", "reasoning_effort", "thinking")
+
+
+def build_thinking_kwargs(
+    provider: ModelProvider,
+    thinking_level: Optional[str],
+    *,
+    has_custom_openai_base: bool = False,
+) -> Dict[str, Any]:
+    """根据 thinking_level（auto/off/low/high）生成厂商适配的思考深度参数。
+
+    - auto：不注入额外参数，完全遵循模型/网关默认行为；
+    - OpenAI 兼容自定义网关/本地推理（如 llama-server Spark-X2.6 / vLLM / SGLang）：
+      透传 `extra_body={"chat_template_kwargs": ...}`（对齐本地 Spark chat.py）；
+    - Ollama：透传 `extra_body={"think": True/False}`；
+    - Claude：`off` 传 `thinking={"type": "disabled"}`，`low/high` 传 `reasoning_effort`；
+    - 官方 OpenAI / DeepSeek / Gemini：`low/high` 传 `reasoning_effort`。
+    """
+    level = (thinking_level or "auto").strip().lower()
+    if level in ("", "auto", "default"):
+        return {}
+    if level not in ("off", "low", "high"):
+        return {}
+
+    if provider in (ModelProvider.OPENAI, ModelProvider.DEEPSEEK) and has_custom_openai_base:
+        if level == "off":
+            return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+        return {
+            "extra_body": {
+                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": level}
+            }
+        }
+    if provider == ModelProvider.OLLAMA:
+        return {"extra_body": {"think": level != "off"}}
+    if provider == ModelProvider.CLAUDE:
+        if level == "off":
+            return {"thinking": {"type": "disabled"}}
+        return {"reasoning_effort": level}
+    if level in ("low", "high"):
+        return {"reasoning_effort": level}
+    return {}
+
+
+def _is_unsupported_optional_param_error(err: Exception) -> bool:
+    """判断异常是否由网关/模型不支持可选参数（stream_options/extra_body/thinking 等）触发。"""
+    low = str(err).lower()
+    if any(
+        k in low
+        for k in (
+            "model_disabled",
+            "model_not_found",
+            "模型已关闭",
+            "模型不存在",
+            "invalid_api_key",
+            "authenticationerror",
+        )
+    ):
+        return False
+    return any(
+        k in low
+        for k in (
+            "stream_options",
+            "chat_template_kwargs",
+            "reasoning_effort",
+            "extra_body",
+            "thinking",
+            "unsupported",
+            "unknown parameter",
+            "unrecognized request argument",
+            "extra inputs are not permitted",
+        )
+    )
+
 
 def apply_prompt_caching(
     messages: List[Dict[str, Any]],
@@ -156,13 +229,30 @@ class LLMProvider:
             kwargs["tools"] = cached_tools
         if tool_choice:
             kwargs["tool_choice"] = tool_choice
+        kwargs.update(
+            build_thinking_kwargs(
+                self.provider,
+                getattr(settings, "thinking_level", "auto"),
+                has_custom_openai_base=bool(getattr(settings, "openai_base_url", None)),
+            )
+        )
 
         max_retries = 3
+        stripped_optional = False
         for attempt in range(max_retries):
             try:
                 response = await acompletion(**kwargs)
                 return response
             except Exception as e:
+                if (
+                    not stripped_optional
+                    and any(k in kwargs for k in _OPTIONAL_REQUEST_KEYS)
+                    and _is_unsupported_optional_param_error(e)
+                ):
+                    for k in _OPTIONAL_REQUEST_KEYS:
+                        kwargs.pop(k, None)
+                    stripped_optional = True
+                    return await acompletion(**kwargs)
                 if attempt == max_retries - 1:
                     raise
                 error_str = str(e).lower()
@@ -242,14 +332,27 @@ class LLMProvider:
             kwargs["tool_choice"] = tool_choice
         if self.provider in (ModelProvider.OPENAI, ModelProvider.DEEPSEEK, ModelProvider.CLAUDE):
             kwargs["stream_options"] = {"include_usage": True}
+        kwargs.update(
+            build_thinking_kwargs(
+                self.provider,
+                getattr(settings, "thinking_level", "auto"),
+                has_custom_openai_base=bool(getattr(settings, "openai_base_url", None)),
+            )
+        )
 
         try:
             response = await acompletion(**kwargs)
         except Exception as e:
-            if "stream_options" in kwargs and any(
-                kw in str(e).lower() for kw in ("stream_options", "unsupported", "unknown", "400")
+            if any(k in kwargs for k in _OPTIONAL_REQUEST_KEYS) and (
+                _is_unsupported_optional_param_error(e)
+                or (
+                    "stream_options" in kwargs
+                    and "unknown" in str(e).lower()
+                    and "model_disabled" not in str(e).lower()
+                )
             ):
-                kwargs.pop("stream_options", None)
+                for k in _OPTIONAL_REQUEST_KEYS:
+                    kwargs.pop(k, None)
                 response = await acompletion(**kwargs)
             else:
                 raise

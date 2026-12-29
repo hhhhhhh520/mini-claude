@@ -83,9 +83,13 @@ def _render_bottom_toolbar() -> str:
         ws_label = f"{ws_name} ({branch})" if branch else ws_name
         mode = get_permission_manager().mode.value
         model = settings.default_model
+        think_level = getattr(settings, "thinking_level", "auto") or "auto"
         ctx_win = get_token_counter(model).limits.context_window
         cost_seg = get_cost_tracker().format_toolbar_segment(context_window=ctx_win)
-        return f" {ws_label} | mode:{mode} (Shift+Tab) | {model} | {cost_seg} | Alt+Enter换行 / @文件 / !命令 "
+        return (
+            f" {ws_label} | mode:{mode} (Shift+Tab) | {model} | think:{think_level} "
+            f"| {cost_seg} | Esc中断 / Alt+Enter换行 "
+        )
     except Exception:
         return ""
 
@@ -377,6 +381,39 @@ class REPLSession:
         display.console.print(f"[yellow][auto-compact] {report}[/]")
         display.console.print(f"[dim]会话已切换到新线程 {new_tid}（持久历史已缩减）[/]")
 
+    async def _sync_and_report_resumed_session(self, graph) -> int:
+        """读取恢复线程的 checkpoint 状态，同步本地消息列表并向用户明确回显已恢复条数。"""
+        from langchain_core.messages import AIMessage, HumanMessage
+
+        try:
+            snap = await graph.aget_state({"configurable": {"thread_id": self.thread_id}})
+            values = getattr(snap, "values", None) or {}
+            msgs = list(values.get("messages") or [])
+        except Exception as e:
+            logger.debug("resume state inspect failed", error=str(e))
+            display.console.print(
+                f"[yellow]⚠ 恢复会话状态读取失败（{type(e).__name__}），将从当前上下文继续。[/]"
+            )
+            return 0
+
+        self.messages = []
+        for msg in msgs:
+            if isinstance(msg, HumanMessage):
+                self.messages.append({"role": "user", "content": msg.content})
+            elif isinstance(msg, AIMessage):
+                self.messages.append({"role": "assistant", "content": msg.content or ""})
+        if self.messages:
+            self.messages = self.manage_history(self.messages)
+
+        total = len(msgs)
+        if total > 0:
+            display.console.print(f"[green]✓ 已恢复会话（共 {total} 条历史消息）[/]")
+        else:
+            display.console.print(
+                f"[yellow]⚠ 已连接会话线程 {self.thread_id}，但其中暂无历史消息（将按新对话继续）。[/]"
+            )
+        return total
+
     async def _run_graph_loop(self):
         """REPL 主循环本体；资源清理由 run_graph 的 finally 统一负责。"""
         from ..agent.graph import get_agent_graph
@@ -437,6 +474,8 @@ class REPLSession:
             logger.debug("session start hook failed", error=str(e))
 
         graph = get_agent_graph()
+        if resumed:
+            await self._sync_and_report_resumed_session(graph)
 
         # 安装交互式原地权限审批处理器（工具命中 ask/confirm 时现场弹 y/a/n，不中断主循环）
         from .approval import (
@@ -607,6 +646,8 @@ class REPLSession:
                             self._rewind_configurable = None
 
                         stop_hook_active = False
+                        from .interrupt import watch_task_for_escape
+
                         while True:
                             turn_task = __import__("asyncio").create_task(
                                 graph.ainvoke(
@@ -617,8 +658,10 @@ class REPLSession:
                                     },
                                 )
                             )
+                            esc_monitor = None
                             try:
-                                result = await turn_task
+                                async with watch_task_for_escape(turn_task) as esc_monitor:
+                                    result = await turn_task
                             except (KeyboardInterrupt, __import__("asyncio").CancelledError):
                                 if not turn_task.done():
                                     turn_task.cancel()
@@ -627,9 +670,14 @@ class REPLSession:
                                     except BaseException:
                                         pass
                                 display.end_stream()
-                                display.console.print(
-                                    "\n[yellow]已中断当前回合（会话历史与上下文已保留）。[/]"
-                                )
+                                if getattr(esc_monitor, "triggered_by_esc", False):
+                                    display.console.print(
+                                        "\n[yellow]已按 Esc 中断当前回合（会话历史与上下文已保留）。[/]"
+                                    )
+                                else:
+                                    display.console.print(
+                                        "\n[yellow]已中断当前回合（会话历史与上下文已保留）。[/]"
+                                    )
                                 break
 
                             from ..agent.state import StopReason

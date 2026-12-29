@@ -6,6 +6,7 @@ Commands:
     /exit, /quit, /q - Exit REPL
     /clear - Clear screen
     /model [name] - Show current model or hot-switch to <name>
+    /think [off|low|high|auto] - Show or switch model thinking depth
 """
 
 from rich.panel import Panel
@@ -24,6 +25,7 @@ class HelpCommandHandler(CommandHandler):
         "/q",
         "/clear",
         "/model",
+        "/think",
     ]
 
     async def handle(self, ctx: CommandContext) -> CommandResult:
@@ -65,6 +67,36 @@ class HelpCommandHandler(CommandHandler):
                 "（本会话即时生效，含子代理；.env 默认值未改动）",
             )
 
+        if cmd == "/think":
+            from ...config.settings import settings as app_settings
+
+            args = (ctx.args or "").strip().lower()
+            cur = getattr(app_settings, "thinking_level", "auto") or "auto"
+            if not args:
+                desc = {
+                    "auto": "模型默认（不传额外参数）",
+                    "off": "关闭思考（最快，防小模型打转）",
+                    "low": "低深度思考",
+                    "high": "高深度思考",
+                }.get(cur, cur)
+                return CommandResult(
+                    handled=True,
+                    message=f"当前思考深度: {cur}（{desc}）\n"
+                    "切换: /think <off|low|high|auto>（支持本地 Spark-X2.6 / 思考模型即时生效）",
+                )
+            if args == "default":
+                args = "auto"
+            if args not in ("off", "low", "high", "auto"):
+                return CommandResult(
+                    handled=True,
+                    error=f"无效思考深度: {args!r}（可选: off / low / high / auto）",
+                )
+            app_settings.thinking_level = args
+            return CommandResult(
+                handled=True,
+                message=f"思考深度已切换: {cur} → {args}（本会话即时生效，状态栏同步更新）",
+            )
+
         return CommandResult(handled=False)
 
     def _show_help(self, ctx: CommandContext) -> CommandResult:
@@ -74,6 +106,7 @@ class HelpCommandHandler(CommandHandler):
 /exit, /quit, /q - Exit REPL
 /clear - Clear screen
 /model [name] - Show current model or hot-switch to <name>
+/think [off|low|high|auto] - Show or switch thinking depth (Spark-X2.6 / reasoning models)
 /status - Show session status (including token usage)
 /tokens - Show detailed token usage
 /metrics - Show Prometheus metrics
@@ -116,5 +149,6 @@ class HelpCommandHandler(CommandHandler):
             "/help, /? - Show this help\n"
             "/exit, /quit, /q - Exit REPL\n"
             "/clear - Clear screen\n"
-            "/model [name] - Show current model or hot-switch to <name>"
+            "/model [name] - Show current model or hot-switch to <name>\n"
+            "/think [off|low|high|auto] - Show or switch thinking depth"
         )

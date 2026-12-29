@@ -19,6 +19,7 @@ _COMMAND_HINTS: Dict[str, str] = {
     "/exit": "退出 REPL",
     "/clear": "清屏",
     "/model": "查看或热切换模型",
+    "/think": "查看或切换思考深度（off / low / high / auto）",
     "/diff": "查看工作区或本会话代码变更 Diff",
     "/undo": "撤销最近一次文件编辑（/undo all 撤销全部）",
     "/init": "扫描项目结构生成 CLAUDE.md",
@@ -238,6 +239,7 @@ async def run_shell_passthrough(command: str, timeout: int = 60) -> Tuple[int, s
         _resolve_initial_cwd,
         _session_env,
         _wrap_cwd_capture,
+        decode_subprocess_output,
         set_session_cwd,
     )
 
@@ -266,9 +268,9 @@ async def run_shell_passthrough(command: str, timeout: int = 60) -> Tuple[int, s
 
     parts: List[str] = []
     if stdout:
-        parts.append(stdout.decode("utf-8", errors="replace").rstrip("\r\n"))
+        parts.append(decode_subprocess_output(stdout).rstrip("\r\n"))
     if stderr:
-        parts.append(stderr.decode("utf-8", errors="replace").rstrip("\r\n"))
+        parts.append(decode_subprocess_output(stderr).rstrip("\r\n"))
     output = "\n".join(p for p in parts if p)
     exit_code = int(process.returncode or 0)
 

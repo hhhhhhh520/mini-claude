@@ -97,6 +97,8 @@ class LLMSettings(BaseSettings):
     prompt_caching_enabled: bool = Field(default=True)
     # 是否在终端折叠/淡显模型的 reasoning_content 思考流
     show_reasoning: bool = Field(default=True)
+    # 思考深度控制：auto（跟随模型默认）/ off / low / high（对应 /think 命令）
+    thinking_level: str = Field(default="auto")
     # 默认仅对主 Agent 暴露核心编程工具（+ MCP 动态工具）；
     # 设 EXPOSE_ALL_TOOLS=true 可暴露全部已注册工具（含 weather / 旧版并行等）
     expose_all_tools: bool = Field(default=False)
@@ -140,6 +142,18 @@ class LLMSettings(BaseSettings):
         if not 1024 <= v <= 128000:
             raise ValueError(f"llm_max_tokens must be between 1024 and 128000, got {v}")
         return v
+
+    @field_validator("thinking_level")
+    @classmethod
+    def validate_thinking_level(cls, v: str) -> str:
+        """Validate thinking_level is one of auto/off/low/high."""
+        norm = (v or "auto").strip().lower()
+        if norm == "default":
+            norm = "auto"
+        valid = ("auto", "off", "low", "high")
+        if norm not in valid:
+            raise ValueError(f"thinking_level must be one of {valid}, got '{v}'")
+        return norm
 
     def get_model_provider(self, model: Optional[str] = None) -> ModelProvider:
         """Detect model provider from model name."""

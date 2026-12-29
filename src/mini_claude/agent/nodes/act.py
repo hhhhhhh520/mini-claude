@@ -250,7 +250,11 @@ async def act_node(state: AgentState) -> dict:
             return {"messages": new_messages}
 
         except Exception as e:
-            logger.error("act_node EXCEPTION", exc_info=True, error=str(e))
+            logger.error(
+                "act_node EXCEPTION",
+                exc_info=(settings.log_level == "DEBUG"),
+                error=str(e),
+            )
             try:
                 request_duration = time.time() - request_start_time
                 metrics_collector.record_request_end(
@@ -270,20 +274,38 @@ async def act_node(state: AgentState) -> dict:
             non_retryable = any(
                 kw in err_lower
                 for kw in (
+                    "400",
                     "401",
                     "402",
                     "403",
+                    "404",
+                    "badrequesterror",
+                    "notfounderror",
                     "authenticationerror",
                     "invalid_api_key",
+                    "invalid_request_error",
+                    "model_disabled",
+                    "model_not_found",
+                    "模型已关闭",
+                    "模型不存在",
                     "insufficient_balance",
                     "余额不足",
                     "permissiondenied",
                 )
             )
             if non_retryable:
+                is_model_err = any(
+                    kw in err_lower
+                    for kw in ("model_disabled", "model_not_found", "模型已关闭", "模型不存在")
+                )
+                hint = (
+                    "\n💡 可在 REPL 内输入 `/model <可用模型名>` 立即切换，或在 `.env` 中修改 `DEFAULT_MODEL`。"
+                    if is_model_err
+                    else ""
+                )
                 return {
-                    "messages": [AIMessage(content=f"模型调用失败：{err_short}")],
-                    "errors": [f"Act error: {err_short}"],
+                    "messages": [AIMessage(content=f"模型调用失败：{err_short}{hint}")],
+                    "errors": [f"Act error: {err_short}{hint}"],
                     "retry_count": 3,
                     "stop_reason": StopReason.ERROR,
                 }
