@@ -888,7 +888,9 @@ class TestUnixCLIEnhancements:
 
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
         monkeypatch.chdir(proj)
+        # 先 setenv 再 delenv：确保即便 CI 原环境未定义这些 key，teardown 时也会把 load_dotenv 写入的键清干净
         for k in ("DEFAULT_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"):
+            monkeypatch.setenv(k, "__unset__")
             monkeypatch.delenv(k, raising=False)
         monkeypatch.setattr(settings, "default_model", "deepseek-v4-flash")
         monkeypatch.setattr(settings, "openai_base_url", None)
@@ -946,6 +948,16 @@ class TestExperienceAndStabilityPolish:
             and "文件夹" in decoded_gbk
             and "不是内部或外部命令" in decoded_gbk
         )
+
+        # 2b) 英文 Windows（locale preferred=cp1252）下同样正确解出 GBK 中文而非 Latin-1 乱码，
+        #     同时保留合法 cp1252 西欧字符（如 café）
+        import locale as _locale
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
+            decoded_on_en_win = decode_subprocess_output(gbk_sample.encode("gbk"))
+            assert "的目录" in decoded_on_en_win and "文件夹" in decoded_on_en_win
+            assert decode_subprocess_output("café".encode("cp1252")) == "café"
 
         # 3) tail_bytes 落在多字节 UTF-8 字符中间时，跳过前导续字节仍按 UTF-8 正确解码
         raw_utf8 = ("前面文字_" + "中文输出测试" * 20).encode("utf-8")
@@ -1060,6 +1072,14 @@ class TestExperienceAndStabilityPolish:
         env_dir = tmp_path / "env_proj"
         monkeypatch.setenv("WORKSPACE_ROOT", str(env_dir))
         assert _resolve_cli_workspace(None) == str(env_dir)
+
+        # 5) 回归守卫：当 workspace_root == cwd 时，~/.ssh/id_rsa 等受保护路径仍必须展开 ~ 并硬拒
+        from mini_claude.utils.safety import validate_path
+
+        ok_ssh, reason_ssh = validate_path(
+            "~/.ssh/id_rsa", workspace=os.getcwd(), require_confirmation=False
+        )
+        assert ok_ssh is False and "protected" in reason_ssh.lower()
 
     @pytest.mark.asyncio
     async def test_escape_monitor_cancels_turn_respects_pause_and_ignores_arrow_sequences(
@@ -1217,6 +1237,7 @@ class TestExperienceAndStabilityPolish:
         proj.mkdir()
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
         monkeypatch.chdir(proj)
+        monkeypatch.setenv("THINKING_LEVEL", "__unset__")
         monkeypatch.delenv("THINKING_LEVEL", raising=False)
         monkeypatch.setattr(settings, "thinking_level", "auto")
         load_environment()

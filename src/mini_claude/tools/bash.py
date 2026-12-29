@@ -152,26 +152,77 @@ def _wrap_cwd_capture(command: str, token: Optional[str] = None) -> Tuple[str, O
     return f"{command}; _mc_rc=$?; echo {_CWD_SENTINEL}$PWD; exit $_mc_rc", None
 
 
+_CJK_ENCODINGS = frozenset(
+    {
+        "cp936",
+        "gbk",
+        "gb18030",
+        "gb2312",
+        "cp950",
+        "big5",
+        "cp932",
+        "shift-jis",
+        "shift_jis",
+        "cp949",
+        "euc-kr",
+    }
+)
+
+
+def _norm_enc(enc: Optional[str]) -> str:
+    return (enc or "").strip().lower().replace("_", "-")
+
+
 def _fallback_encodings() -> List[str]:
-    """返回非 UTF-8 时的本地回退编码顺序（Windows 优先系统代码页/GB18030）。"""
+    """返回非 UTF-8 时的本地回退编码顺序。
+
+    - 中文/东亚系统代码页（如 cp936）排最前；
+    - 英文 Windows（preferred=cp1252）等单字节代码页不能排在 gb18030 之前，
+      否则几乎所有 GBK 字节都会被 cp1252 无报错解成 Latin-1 乱码（Çý¶¯Æ÷）。
+    """
     candidates: List[str] = []
     seen = set()
 
     def _add(enc: Optional[str]) -> None:
-        if not enc:
-            return
-        norm = enc.strip().lower().replace("_", "-")
+        norm = _norm_enc(enc)
         if not norm or norm in ("utf-8", "utf8", "utf-8-sig") or norm in seen:
             return
         seen.add(norm)
         candidates.append(enc)
 
-    _add(locale.getpreferredencoding(False))
-    _add("gb18030")
-    _add("gbk")
+    pref = locale.getpreferredencoding(False)
+    if _norm_enc(pref) in _CJK_ENCODINGS:
+        _add(pref)
+        _add("gb18030")
+        _add("gbk")
+    else:
+        _add("gb18030")
+        _add("gbk")
+        _add(pref)
     if os.name == "nt":
         _add("mbcs")
     return candidates
+
+
+def _try_strict_decode_candidates(data: bytes, candidates: List[str]) -> Optional[str]:
+    """按优先级尝试严格解码；在非 CJK 区域下，仅当结果确实含 CJK 字符时才优先采信 gb18030/gbk。"""
+    pref_norm = _norm_enc(locale.getpreferredencoding(False))
+    pref_is_cjk = pref_norm in _CJK_ENCODINGS
+    cjk_fallback: Optional[str] = None
+    for enc in candidates:
+        try:
+            decoded = data.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        enc_norm = _norm_enc(enc)
+        if not pref_is_cjk and enc_norm in ("gb18030", "gbk"):
+            if any("\u4e00" <= ch <= "\u9fff" for ch in decoded):
+                return decoded
+            if cjk_fallback is None:
+                cjk_fallback = decoded
+            continue
+        return decoded
+    return cjk_fallback
 
 
 def _decode_single_chunk(data: bytes, candidates: List[str]) -> str:
@@ -182,11 +233,9 @@ def _decode_single_chunk(data: bytes, candidates: List[str]) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
-    for enc in candidates:
-        try:
-            return data.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
+    strict_hit = _try_strict_decode_candidates(data, candidates)
+    if strict_hit is not None:
+        return strict_hit
     utf8_text = data.decode("utf-8", errors="replace")
     best_text = utf8_text
     best_bad = utf8_text.count("\ufffd")
@@ -226,11 +275,9 @@ def decode_subprocess_output(data: bytes, *, may_start_mid_char: bool = False) -
         pass
 
     candidates = _fallback_encodings()
-    for enc in candidates:
-        try:
-            return data.decode(enc)
-        except (UnicodeDecodeError, LookupError):
-            continue
+    strict_hit = _try_strict_decode_candidates(data, candidates)
+    if strict_hit is not None:
+        return strict_hit
 
     # 混合编码或含二进制噪点时逐行解码
     lines = data.splitlines(keepends=True)

@@ -785,6 +785,7 @@ class TestMemoryAndProfileSystem:
 
         pfile = tmp_path / "profile.json"
         monkeypatch.setattr(settings, "user_profile_path", str(pfile))
+        monkeypatch.setattr(settings, "workspace_root", str(tmp_path))
 
         # profile 文件尚未创建时不注入噪音块
         msgs_before = "\n".join(m["content"] for m in build_system_messages())

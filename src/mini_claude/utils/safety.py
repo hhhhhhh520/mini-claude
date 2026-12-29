@@ -1439,10 +1439,11 @@ def validate_path(
         if pattern in path_lower:
             return False, f"Path traversal pattern detected: {pattern}"
 
-    # 3. Resolve the path (handles symlinks)
+    # 3. Resolve the path (handles ~ home expansion and symlinks)
     try:
-        # First get absolute path
-        path_abs = os.path.abspath(path)
+        # 先展开 ~ 用户目录前缀（与下方 PROTECTED_PATHS 的 expanduser 对齐，
+        # 防止 workspace_root == cwd 时 ~/.ssh/id_rsa 被当成工作区内相对路径误放行）
+        path_abs = os.path.abspath(os.path.expanduser(path))
 
         # Use pathlib.resolve() which correctly handles both symlinks and
         # Windows 8.3 short names (e.g., RUNNER~1 -> runneradmin) without

@@ -31,15 +31,20 @@ def pytest_configure(config):
 
 @pytest.fixture(autouse=True)
 def _reset_global_rate_limiter():
-    """隔离测试间全局 RateLimiter、文件快照表与成本追踪器状态，防跨测试污染。"""
+    """隔离测试间全局 RateLimiter、文件快照表、成本追踪器与 CLI 易变配置，防跨测试污染。"""
+    from mini_claude.config.settings import settings
     from mini_claude.llm.cost import reset_cost_tracker
     from mini_claude.utils.file_tracker import reset_file_tracker
     from mini_claude.utils.safety import reset_rate_limiter
 
+    orig_workspace = settings.workspace_root
+    orig_thinking = getattr(settings, "thinking_level", "auto")
     reset_rate_limiter()
     reset_file_tracker()
     reset_cost_tracker()
     yield
+    settings.workspace_root = orig_workspace
+    settings.thinking_level = orig_thinking
     reset_rate_limiter()
     reset_file_tracker()
     reset_cost_tracker()
