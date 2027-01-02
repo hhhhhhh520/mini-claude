@@ -35,17 +35,11 @@ from mini_claude.agent.state import create_initial_state
 
 
 def _bypass_degradation(monkeypatch):
-    """旁路降级管理器：全量跑时网络型测试可能把模型推到 fallback，
-    导致 act 走真实 provider 分支（无 key 即炸）。图级 fake 测试一律旁路。"""
-    from unittest.mock import MagicMock
-
-    from mini_claude.config.settings import settings
-
-    degr = MagicMock()
-    degr.model.get_current_model.return_value = settings.default_model
+    """旁路降级管理器：给图级 fake 测试提供干净的 DegradationManager 实例。"""
+    from mini_claude.agent.degradation import DegradationManager
     import mini_claude.agent.nodes.act as act_mod
 
-    monkeypatch.setattr(act_mod, "get_degradation_manager", lambda: degr)
+    monkeypatch.setattr(act_mod, "get_degradation_manager", lambda: DegradationManager())
 
 
 @pytest.fixture(autouse=True)

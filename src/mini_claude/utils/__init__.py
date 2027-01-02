@@ -3,20 +3,6 @@
 from datetime import datetime
 
 from mini_claude.utils.profile import UserProfile, UserProfileManager
-from mini_claude.utils.vector_store import (
-    VectorStore,
-    SearchResult,
-    Document,
-    VectorStoreError,
-    DependencyNotFoundError,
-    check_vector_store_dependencies,
-    get_recommended_backend,
-)
-from mini_claude.utils.enhanced_memory import (
-    EnhancedMemoryManager,
-    SessionSearchResult,
-    get_enhanced_memory_manager,
-)
 from mini_claude.utils.safety import (
     RateLimiter,
     get_rate_limiter,
@@ -44,16 +30,6 @@ __all__ = [
     "generate_agent_id",
     "UserProfile",
     "UserProfileManager",
-    "VectorStore",
-    "SearchResult",
-    "Document",
-    "VectorStoreError",
-    "DependencyNotFoundError",
-    "check_vector_store_dependencies",
-    "get_recommended_backend",
-    "EnhancedMemoryManager",
-    "SessionSearchResult",
-    "get_enhanced_memory_manager",
     "RateLimiter",
     "get_rate_limiter",
     "reset_rate_limiter",

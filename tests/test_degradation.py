@@ -7,136 +7,10 @@ from mini_claude.agent.degradation import (
     DegradationType,
     DegradationEvent,
     DegradationHistory,
-    ModelDegradation,
     ExponentialBackoff,
     ToolDegradation,
-    StrategyDegradation,
     DegradationManager,
 )
-
-
-# =============================================================================
-# ModelDegradation Tests
-# =============================================================================
-
-
-class TestModelDegradation:
-    """Tests for ModelDegradation class."""
-
-    def test_initial_state(self):
-        """Test initial state is correct."""
-        degr = ModelDegradation(
-            {
-                "primary": "deepseek-chat",
-                "fallbacks": ["gpt-4o-mini", "claude-3-haiku"],
-            }
-        )
-
-        assert degr.get_current_model() == "deepseek-chat"
-        assert degr.get_model_chain() == ["deepseek-chat", "gpt-4o-mini", "claude-3-haiku"]
-
-    def test_no_fallbacks(self):
-        """Test with no fallback models."""
-        degr = ModelDegradation({"primary": "deepseek-chat"})
-
-        assert degr.get_current_model() == "deepseek-chat"
-        assert degr.get_model_chain() == ["deepseek-chat"]
-
-    def test_record_failure_degrades(self):
-        """Test that recording failures triggers degradation."""
-        degr = ModelDegradation(
-            {
-                "primary": "deepseek-chat",
-                "fallbacks": ["gpt-4o-mini"],
-                "max_failures": 2,
-            }
-        )
-
-        # First failure - no degradation yet
-        model = degr.record_failure("deepseek-chat", "API timeout")
-        assert model == "deepseek-chat"
-
-        # Second failure - should degrade
-        model = degr.record_failure("deepseek-chat", "API timeout")
-        assert model == "gpt-4o-mini"
-
-        # Check history
-        events = degr.history.get_by_type(DegradationType.MODEL)
-        assert len(events) == 1
-        assert events[0].from_value == "deepseek-chat"
-        assert events[0].to_value == "gpt-4o-mini"
-
-    def test_no_more_fallbacks(self):
-        """Test behavior when no more fallbacks available."""
-        degr = ModelDegradation(
-            {
-                "primary": "deepseek-chat",
-                "fallbacks": ["gpt-4o-mini"],
-                "max_failures": 1,
-            }
-        )
-
-        # Degrade to fallback
-        degr.record_failure("deepseek-chat", "Error")
-        assert degr.get_current_model() == "gpt-4o-mini"
-
-        # Fallback also fails - should stay on fallback
-        model = degr.record_failure("gpt-4o-mini", "Error")
-        assert model == "gpt-4o-mini"
-
-    def test_record_success(self):
-        """Test that success resets failure count."""
-        degr = ModelDegradation(
-            {
-                "primary": "deepseek-chat",
-                "fallbacks": ["gpt-4o-mini"],
-                "max_failures": 2,
-            }
-        )
-
-        degr.record_failure("deepseek-chat", "Error")
-        degr.record_success("deepseek-chat")
-
-        # Failure count should be reset
-        degr.record_failure("deepseek-chat", "Error")
-        assert degr.get_current_model() == "deepseek-chat"
-
-    def test_manual_reset(self):
-        """Test manual reset to primary."""
-        degr = ModelDegradation(
-            {
-                "primary": "deepseek-chat",
-                "fallbacks": ["gpt-4o-mini"],
-                "max_failures": 1,
-            }
-        )
-
-        degr.record_failure("deepseek-chat", "Error")
-        assert degr.get_current_model() == "gpt-4o-mini"
-
-        degr.reset()
-        assert degr.get_current_model() == "deepseek-chat"
-
-    def test_auto_reset(self):
-        """Test auto-reset after timeout."""
-        degr = ModelDegradation(
-            {
-                "primary": "deepseek-chat",
-                "fallbacks": ["gpt-4o-mini"],
-                "max_failures": 1,
-                "reset_after_seconds": 0.1,  # 100ms for testing
-            }
-        )
-
-        degr.record_failure("deepseek-chat", "Error")
-        assert degr.get_current_model() == "gpt-4o-mini"
-
-        # Wait for auto-reset
-        import time
-
-        time.sleep(0.15)
-
-        assert degr.get_current_model() == "deepseek-chat"
 
 
 # =============================================================================
@@ -347,84 +221,6 @@ class TestToolDegradation:
 
 
 # =============================================================================
-# StrategyDegradation Tests
-# =============================================================================
-
-
-class TestStrategyDegradation:
-    """Tests for StrategyDegradation class."""
-
-    def test_initial_state(self):
-        """Test initial state."""
-        degr = StrategyDegradation({"initial_strategy": "react"})
-
-        assert degr.get_current_strategy() == "react"
-
-    def test_record_failure_degrades(self):
-        """Test that failures trigger strategy degradation."""
-        degr = StrategyDegradation(
-            {
-                "initial_strategy": "reflexion",
-                "max_failures": 1,
-            }
-        )
-
-        assert degr.get_current_strategy() == "reflexion"
-
-        degr.record_failure("reflexion", "Max iterations exceeded")
-        assert degr.get_current_strategy() == "react"
-
-    def test_degrade_to_simple(self):
-        """Test degradation chain: reflexion -> react -> simple."""
-        degr = StrategyDegradation(
-            {
-                "initial_strategy": "reflexion",
-                "max_failures": 1,
-            }
-        )
-
-        degr.record_failure("reflexion", "Error")
-        assert degr.get_current_strategy() == "react"
-
-        degr.record_failure("react", "Error")
-        assert degr.get_current_strategy() == "simple"
-
-        # No simpler strategy
-        degr.record_failure("simple", "Error")
-        assert degr.get_current_strategy() == "simple"
-
-    def test_record_success(self):
-        """Test success resets failure count."""
-        degr = StrategyDegradation(
-            {
-                "initial_strategy": "reflexion",
-                "max_failures": 2,
-            }
-        )
-
-        degr.record_failure("reflexion", "Error")
-        degr.record_success("reflexion")
-        degr.record_failure("reflexion", "Error")
-
-        assert degr.get_current_strategy() == "reflexion"
-
-    def test_reset(self):
-        """Test manual reset."""
-        degr = StrategyDegradation(
-            {
-                "initial_strategy": "reflexion",
-                "max_failures": 1,
-            }
-        )
-
-        degr.record_failure("reflexion", "Error")
-        assert degr.get_current_strategy() == "react"
-
-        degr.reset()
-        assert degr.get_current_strategy() == "reflexion"
-
-
-# =============================================================================
 # DegradationManager Tests
 # =============================================================================
 
@@ -436,19 +232,16 @@ class TestDegradationManager:
         """Test initial state."""
         manager = DegradationManager(
             {
-                "model": {"primary": "deepseek-chat"},
                 "backoff": {"max_retries": 3},
                 "tool": {"max_failures": 3},
-                "strategy": {"initial_strategy": "react"},
             }
         )
 
         status = manager.get_status()
 
         assert status["enabled"] is True
-        assert status["model"]["current"] == "deepseek-chat"
         assert status["backoff"]["max_retries"] == 3
-        assert status["strategy"]["current"] == "react"
+        assert status["tool"]["disabled"] == []
 
     def test_disabled(self):
         """Test disabled manager."""
@@ -458,54 +251,25 @@ class TestDegradationManager:
 
     def test_reset_all(self):
         """Test resetting all strategies."""
-        manager = DegradationManager(
-            {
-                "model": {
-                    "primary": "deepseek-chat",
-                    "fallbacks": ["gpt-4o-mini"],
-                    "max_failures": 1,
-                },
-                "strategy": {"initial_strategy": "reflexion", "max_failures": 1},
-            }
-        )
+        manager = DegradationManager({"tool": {"max_failures": 1}})
 
-        # Degrade model and strategy
-        manager.model.record_failure("deepseek-chat", "Error")
-        manager.strategy.record_failure("reflexion", "Error")
-
-        assert manager.model.get_current_model() == "gpt-4o-mini"
-        assert manager.strategy.get_current_strategy() == "react"
+        manager.tool.record_failure("web_search", "Error")
+        assert manager.tool.should_skip("web_search") is True
 
         manager.reset_all()
-
-        assert manager.model.get_current_model() == "deepseek-chat"
-        assert manager.strategy.get_current_strategy() == "reflexion"
+        assert manager.tool.should_skip("web_search") is False
 
     def test_get_history(self):
         """Test getting combined history."""
-        manager = DegradationManager(
-            {
-                "model": {
-                    "primary": "deepseek-chat",
-                    "fallbacks": ["gpt-4o-mini"],
-                    "max_failures": 1,
-                },
-                "tool": {"max_failures": 1},
-            }
-        )
+        manager = DegradationManager({"tool": {"max_failures": 1}})
 
-        # Create some events
-        manager.model.record_failure("deepseek-chat", "Error")
         manager.tool.record_failure("web_search", "Error")
         manager.tool.record_failure("web_search", "Error")
 
         history = manager.get_history()
 
-        # Should have 2 events: model degradation + tool degradation
-        assert len(history) >= 2
-        types = [e.type for e in history]
-        assert DegradationType.MODEL in types
-        assert DegradationType.TOOL in types
+        assert len(history) >= 1
+        assert all(e.type == DegradationType.TOOL for e in history)
 
 
 # =============================================================================
@@ -523,16 +287,16 @@ class TestDegradationHistory:
         for i in range(10):
             history.add(
                 DegradationEvent(
-                    type=DegradationType.MODEL,
+                    type=DegradationType.TOOL,
                     timestamp=datetime.now(),
-                    from_value=f"model_{i}",
-                    to_value=f"model_{i + 1}",
+                    from_value=f"tool_{i}",
+                    to_value="disabled",
                     reason="test",
                 )
             )
 
         assert len(history.events) == 5  # Max 5 events
-        assert history.events[0].from_value == "model_5"  # Oldest kept
+        assert history.events[0].from_value == "tool_5"  # Oldest kept
 
     def test_get_recent(self):
         """Test getting recent events."""
@@ -541,17 +305,17 @@ class TestDegradationHistory:
         for i in range(5):
             history.add(
                 DegradationEvent(
-                    type=DegradationType.MODEL,
+                    type=DegradationType.TOOL,
                     timestamp=datetime.now(),
-                    from_value=f"model_{i}",
-                    to_value=f"model_{i + 1}",
+                    from_value=f"tool_{i}",
+                    to_value="disabled",
                     reason="test",
                 )
             )
 
         recent = history.get_recent(3)
         assert len(recent) == 3
-        assert recent[0].from_value == "model_2"
+        assert recent[0].from_value == "tool_2"
 
     def test_get_by_type(self):
         """Test filtering by type."""
@@ -559,10 +323,10 @@ class TestDegradationHistory:
 
         history.add(
             DegradationEvent(
-                type=DegradationType.MODEL,
+                type=DegradationType.CONTEXT,
                 timestamp=datetime.now(),
-                from_value="a",
-                to_value="b",
+                from_value="0",
+                to_value="1",
                 reason="test",
             )
         )
@@ -577,16 +341,16 @@ class TestDegradationHistory:
         )
         history.add(
             DegradationEvent(
-                type=DegradationType.MODEL,
+                type=DegradationType.CONTEXT,
                 timestamp=datetime.now(),
-                from_value="e",
-                to_value="f",
+                from_value="1",
+                to_value="2",
                 reason="test",
             )
         )
 
-        model_events = history.get_by_type(DegradationType.MODEL)
-        assert len(model_events) == 2
+        context_events = history.get_by_type(DegradationType.CONTEXT)
+        assert len(context_events) == 2
 
         tool_events = history.get_by_type(DegradationType.TOOL)
         assert len(tool_events) == 1
@@ -605,11 +369,6 @@ class TestIntegration:
         """Test complete degradation flow."""
         manager = DegradationManager(
             {
-                "model": {
-                    "primary": "deepseek-chat",
-                    "fallbacks": ["gpt-4o-mini"],
-                    "max_failures": 1,
-                },
                 "backoff": {
                     "max_retries": 1,
                     "initial_delay": 0.01,
@@ -620,22 +379,15 @@ class TestIntegration:
             }
         )
 
-        # Simulate model failure
-        manager.model.record_failure("deepseek-chat", "API timeout")
-        assert manager.model.get_current_model() == "gpt-4o-mini"
-
         # Simulate tool failure
-        manager.tool.record_failure("web_search", "Rate limit")
         manager.tool.record_failure("web_search", "Rate limit")
         assert manager.tool.should_skip("web_search") is True
 
         # Check status
         status = manager.get_status()
-        assert status["model"]["current"] == "gpt-4o-mini"
         assert "web_search" in status["tool"]["disabled"]
 
         # Reset all
         manager.reset_all()
         status = manager.get_status()
-        assert status["model"]["current"] == "deepseek-chat"
         assert status["tool"]["disabled"] == []

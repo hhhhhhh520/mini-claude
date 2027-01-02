@@ -1864,35 +1864,15 @@ _rate_limiter: Optional[RateLimiter] = None
 
 
 def get_rate_limiter() -> RateLimiter:
-    """Get or create the global rate limiter instance.
-
-    This function provides backward compatibility with existing code.
-    New code should prefer ApplicationContext.rate_limiter.
-    """
+    """Get or create the global rate limiter instance."""
     global _rate_limiter
     if _rate_limiter is None:
-        # Try to use ApplicationContext first
-        try:
-            from mini_claude.context import get_context
-
-            ctx = get_context()
-            if ctx._rate_limiter.is_initialized():
-                _rate_limiter = ctx.rate_limiter
-            else:
-                _rate_limiter = RateLimiter(
-                    requests_per_minute=settings.rate_limit_requests_per_minute,
-                    strategy=settings.rate_limit_strategy,
-                    burst_size=settings.rate_limit_burst_size,
-                    enabled=settings.rate_limit_enabled,
-                )
-                ctx.rate_limiter = _rate_limiter
-        except ImportError:
-            _rate_limiter = RateLimiter(
-                requests_per_minute=settings.rate_limit_requests_per_minute,
-                strategy=settings.rate_limit_strategy,
-                burst_size=settings.rate_limit_burst_size,
-                enabled=settings.rate_limit_enabled,
-            )
+        _rate_limiter = RateLimiter(
+            requests_per_minute=settings.rate_limit_requests_per_minute,
+            strategy=settings.rate_limit_strategy,
+            burst_size=settings.rate_limit_burst_size,
+            enabled=settings.rate_limit_enabled,
+        )
     return _rate_limiter
 
 
@@ -1900,11 +1880,3 @@ def reset_rate_limiter() -> None:
     """Reset the global rate limiter (for testing)."""
     global _rate_limiter
     _rate_limiter = None
-    # Also reset in context
-    try:
-        from mini_claude.context import get_context
-
-        ctx = get_context()
-        ctx._rate_limiter.reset()
-    except ImportError:
-        pass

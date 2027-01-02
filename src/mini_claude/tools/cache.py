@@ -349,57 +349,20 @@ _cache_instance: Optional[ToolCache] = None
 
 
 def get_tool_cache() -> ToolCache:
-    """Get or create the global tool cache instance.
-
-    This function provides backward compatibility with existing code.
-    New code should prefer ApplicationContext.tool_cache.
-
-    Returns:
-        ToolCache instance
-    """
+    """Get or create the global tool cache instance."""
     global _cache_instance
-
     if _cache_instance is None:
-        # Try to use ApplicationContext first
-        try:
-            from mini_claude.context import get_context
+        from mini_claude.config.settings import settings
 
-            ctx = get_context()
-            if ctx._tool_cache.is_initialized():
-                _cache_instance = ctx.tool_cache
-            else:
-                from mini_claude.config.settings import settings
-
-                _cache_instance = ToolCache(
-                    ttl_seconds=settings.tool_cache_ttl_seconds,
-                    max_size=settings.tool_cache_max_size,
-                    cacheable_tools=settings.tool_cache_tools,
-                )
-                ctx.tool_cache = _cache_instance
-        except ImportError:
-            from mini_claude.config.settings import settings
-
-            _cache_instance = ToolCache(
-                ttl_seconds=settings.tool_cache_ttl_seconds,
-                max_size=settings.tool_cache_max_size,
-                cacheable_tools=settings.tool_cache_tools,
-            )
-
+        _cache_instance = ToolCache(
+            ttl_seconds=settings.tool_cache_ttl_seconds,
+            max_size=settings.tool_cache_max_size,
+            cacheable_tools=settings.tool_cache_tools,
+        )
     return _cache_instance
 
 
 def reset_tool_cache() -> None:
-    """Reset the global cache instance.
-
-    Used for testing or when settings change.
-    """
+    """Reset the global cache instance."""
     global _cache_instance
     _cache_instance = None
-    # Also reset in context
-    try:
-        from mini_claude.context import get_context
-
-        ctx = get_context()
-        ctx._tool_cache.reset()
-    except ImportError:
-        pass

@@ -106,7 +106,6 @@ class TestExecuteToolWithParseError:
         # Mock 依赖
         degr_manager = MagicMock()
         degr_manager.tool.should_skip.return_value = False
-        metrics_collector = MagicMock()
 
         new_messages = []
 
@@ -114,8 +113,6 @@ class TestExecuteToolWithParseError:
             "write_file",
             tool_args,
             degr_manager,
-            metrics_collector,
-            lambda name, args: MagicMock(),
             new_messages,
         )
 
@@ -131,7 +128,6 @@ class TestExecuteToolWithParseError:
 
         degr_manager = MagicMock()
         degr_manager.tool.should_skip.return_value = False
-        metrics_collector = MagicMock()
 
         new_messages = []
 
@@ -139,8 +135,6 @@ class TestExecuteToolWithParseError:
             "write_file",
             tool_args,
             degr_manager,
-            metrics_collector,
-            lambda name, args: MagicMock(),
             new_messages,
         )
 
@@ -279,7 +273,6 @@ class TestIntegrationScenarios:
 
         degr_manager = MagicMock()
         degr_manager.tool.should_skip.return_value = False
-        metrics_collector = MagicMock()
 
         new_messages = []
 
@@ -288,8 +281,6 @@ class TestIntegrationScenarios:
             "edit_file",
             tool_args,
             degr_manager,
-            metrics_collector,
-            lambda name, args: MagicMock(),
             new_messages,
         )
 

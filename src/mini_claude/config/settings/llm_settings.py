@@ -100,7 +100,7 @@ class LLMSettings(BaseSettings):
     # 思考深度控制：auto（跟随模型默认）/ off / low / high（对应 /think 命令）
     thinking_level: str = Field(default="auto")
     # 默认仅对主 Agent 暴露核心编程工具（+ MCP 动态工具）；
-    # 设 EXPOSE_ALL_TOOLS=true 可暴露全部已注册工具（含 weather / 旧版并行等）
+    # 设 EXPOSE_ALL_TOOLS=true 可暴露全部已注册工具（含 task_* / force_write / spawn_parallel 等）
     expose_all_tools: bool = Field(default=False)
 
     @field_validator("max_iterations")

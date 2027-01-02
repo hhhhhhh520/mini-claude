@@ -167,10 +167,9 @@ def get_command_registry() -> CommandRegistry:
         _registry = CommandRegistry()
         # Import and register all handlers
         from . import profile_handler, session_handler, metrics_handler
-        from . import cache_handler, config_handler, log_handler
+        from . import cache_handler
         from . import (
             add_dir_handler,
-            alert_handler,
             compact_handler,
             dev_handler,
             help_handler,
@@ -186,9 +185,6 @@ def get_command_registry() -> CommandRegistry:
             session_handler.SessionCommandHandler,
             metrics_handler.MetricsCommandHandler,
             cache_handler.CacheCommandHandler,
-            config_handler.ConfigCommandHandler,
-            log_handler.LogCommandHandler,
-            alert_handler.AlertCommandHandler,
             help_handler.HelpCommandHandler,
             dev_handler.DevCommandHandler,
             skill_handler.SkillCommandHandler,

@@ -5,7 +5,6 @@ import tempfile
 import os
 
 from mini_claude.utils.token_manager import TokenCounter
-from mini_claude.utils.memory import SessionMemory
 from mini_claude.utils.session import SessionManager
 
 
@@ -111,83 +110,6 @@ class TestTokenCounterSummary:
         assert len(compressed) < len(messages)
         assert summary is not None
         assert "历史对话摘要" in compressed[1]["content"]
-
-
-class TestSessionMemory:
-    """SessionMemory tests."""
-
-    def test_session_memory_creation(self):
-        """Test SessionMemory creation."""
-        memory = SessionMemory(thread_id="test-123")
-        assert memory.thread_id == "test-123"
-        assert memory.messages == []
-        assert memory.summary is None
-
-    def test_session_memory_with_summary(self):
-        """Test SessionMemory with summary."""
-        memory = SessionMemory(thread_id="test-123", summary="这是一个测试摘要")
-        assert memory.summary == "这是一个测试摘要"
-
-    def test_add_message(self):
-        """Test adding messages."""
-        memory = SessionMemory(thread_id="test-123")
-        memory.add_message("user", "你好")
-        assert len(memory.messages) == 1
-        assert memory.messages[0]["role"] == "user"
-        assert memory.messages[0]["content"] == "你好"
-
-    def test_get_recent_messages(self):
-        """Test getting recent messages."""
-        memory = SessionMemory(thread_id="test-123")
-        for i in range(10):
-            memory.add_message("user", f"消息 {i}")
-
-        recent = memory.get_recent_messages(5)
-        assert len(recent) == 5
-        assert recent[0]["content"] == "消息 5"
-
-    def test_to_system_message(self):
-        """Test converting summary to system message."""
-        memory = SessionMemory(thread_id="test-123", summary="这是历史对话摘要")
-
-        sys_msg = memory.to_system_message()
-        assert sys_msg is not None
-        assert sys_msg["role"] == "system"
-        assert "<conversation_summary>" in sys_msg["content"]
-        assert "这是历史对话摘要" in sys_msg["content"]
-
-    def test_to_system_message_no_summary(self):
-        """Test to_system_message when no summary."""
-        memory = SessionMemory(thread_id="test-123")
-        sys_msg = memory.to_system_message()
-        assert sys_msg is None
-
-    def test_get_context_messages(self):
-        """Test getting context messages with summary."""
-        memory = SessionMemory(thread_id="test-123", summary="历史摘要")
-        memory.add_message("user", "新问题")
-
-        context = memory.get_context_messages()
-        assert len(context) == 2
-        assert context[0]["role"] == "system"
-        assert context[1]["role"] == "user"
-
-    def test_get_context_messages_no_summary(self):
-        """Test getting context messages without summary."""
-        memory = SessionMemory(thread_id="test-123")
-        memory.add_message("user", "问题")
-
-        context = memory.get_context_messages()
-        assert len(context) == 1
-        assert context[0]["role"] == "user"
-
-    def test_to_dict(self):
-        """Test converting to dictionary."""
-        memory = SessionMemory(thread_id="test-123", summary="摘要", total_tokens=100)
-        data = memory.to_dict()
-        assert data["thread_id"] == "test-123"
-        assert data["summary"] == "摘要"
-        assert data["total_tokens"] == 100
 
 
 class TestSessionManager:
@@ -323,22 +245,3 @@ class TestIntegration:
         # 4. Load full and check metadata
         full = session_manager.load_session_full("workflow-test")
         assert full["compressed_at"] is not None
-
-    def test_session_memory_integration(self):
-        """Test SessionMemory integration with summary."""
-        # 1. Create memory with messages
-        memory = SessionMemory(thread_id="integration-test")
-        for i in range(10):
-            memory.add_message("user", f"消息 {i}")
-            memory.add_message("assistant", f"回复 {i}")
-
-        # 2. Set summary
-        memory.summary = "用户进行了多轮对话"
-
-        # 3. Get context messages
-        context = memory.get_context_messages()
-        assert len(context) == 21  # 1 summary + 20 messages
-
-        # 4. Verify summary is first
-        assert context[0]["role"] == "system"
-        assert "<conversation_summary>" in context[0]["content"]

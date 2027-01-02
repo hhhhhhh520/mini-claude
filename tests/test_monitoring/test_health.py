@@ -15,7 +15,6 @@ from mini_claude.monitoring.health import (
     ToolHealth,
     HealthReport,
     check_health,
-    run_health_server,
 )
 
 
@@ -485,31 +484,6 @@ class TestCheckHealthFunction:
 
         assert report is not None
         assert isinstance(report, HealthReport)
-
-
-class TestHealthServer:
-    """Test health HTTP server."""
-
-    @pytest.mark.asyncio
-    async def test_run_health_server_creates_app(self):
-        """Test that health server creates an aiohttp app."""
-        app = await run_health_server(port=8080, run=False)
-
-        # Check routes are registered
-        # aiohttp uses route.resource to get path info
-        registered_paths = []
-        for route in app.router.routes():
-            resource = route.resource
-            if resource:
-                # Get the canonical path from resource
-                registered_paths.append(resource.canonical)
-
-        assert "/health" in registered_paths
-        assert "/healthz" in registered_paths
-        assert "/ready" in registered_paths
-        assert "/readyz" in registered_paths
-        assert "/live" in registered_paths
-        assert "/livez" in registered_paths
 
 
 class TestHealthJSONOutput:

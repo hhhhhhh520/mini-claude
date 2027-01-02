@@ -44,7 +44,7 @@ def mcp_tool():
 def _deps():
     degr = MagicMock()
     degr.tool.should_skip.return_value = False
-    return degr, MagicMock(), lambda n, a: MagicMock()
+    return (degr,)
 
 
 class TestMcpConfirmationChannel:

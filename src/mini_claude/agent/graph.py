@@ -10,12 +10,10 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from .state import AgentState
 from .nodes import (
     think_node,
-    plan_node,
     act_node,
     observe_node,
     handle_error_node,
     retry_node,
-    should_continue_router,
 )
 from .routers import (
     route_after_observe,
@@ -114,28 +112,6 @@ def build_agent_graph(checkpointer_path: str = "sessions.db"):
     compiled = graph.compile(checkpointer=AsyncSqliteSaver(conn, serde=serde))
     _checkpoint_conns.append(conn)
     return compiled
-
-
-def build_agent_graph_simple():
-    """Build simplified agent graph (4 nodes, for testing).
-
-    简化版图结构（用于测试）：
-        THINK → PLAN → ACT → OBSERVE → (循环/END)
-    """
-    graph = StateGraph(AgentState)
-
-    graph.add_node("think", think_node)
-    graph.add_node("plan", plan_node)
-    graph.add_node("act", act_node)
-    graph.add_node("observe", observe_node)
-
-    graph.set_entry_point("think")
-    graph.add_edge("think", "plan")
-    graph.add_edge("plan", "act")
-    graph.add_edge("act", "observe")
-    graph.add_conditional_edges("observe", should_continue_router, {True: "think", False: END})
-
-    return graph.compile()
 
 
 def build_agent_graph_no_checkpoint():

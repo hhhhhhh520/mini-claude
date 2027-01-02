@@ -11,7 +11,7 @@ This module provides the main Settings class that:
 import os
 from pathlib import Path
 from threading import Lock
-from typing import Optional, List, Set, Callable, Dict, Any, TYPE_CHECKING
+from typing import Optional, List, Set, Callable, Dict, Any
 
 from pydantic import model_validator
 
@@ -24,9 +24,6 @@ from .llm_settings import LLMSettings
 from .logging_settings import LoggingSettings
 from .monitoring_settings import MonitoringSettings
 from .security_settings import SecuritySettings
-
-if TYPE_CHECKING:
-    from ..validation import ValidationResult
 
 
 class Settings(
@@ -83,7 +80,6 @@ class Settings(
     @model_validator(mode="after")
     def validate_cross_field_dependencies(self) -> "Settings":
         """Validate cross-field dependencies."""
-        # token_warn_ratio should be less than token_budget_ratio
         if self.token_warn_ratio >= self.token_budget_ratio:
             import logging
 
@@ -92,26 +88,7 @@ class Settings(
                 f"token_budget_ratio ({self.token_budget_ratio})"
             )
 
-        # Production environment validation
-        if self.environment.lower() == "prod":
-            if self.alert_enabled and not self.alert_webhook_url:
-                import logging
-
-                logging.getLogger(__name__).warning(
-                    "Production environment should have alert_webhook_url configured"
-                )
-
         return self
-
-    def validate_configuration(self) -> "ValidationResult":
-        """Validate configuration settings comprehensively.
-
-        Returns:
-            ValidationResult containing all warnings and errors
-        """
-        from ..validation import validate_configuration
-
-        return validate_configuration(self)
 
     def reload(self, env_file: Optional[str] = None) -> "ConfigReloadResult":
         """Reload configuration from .env file.

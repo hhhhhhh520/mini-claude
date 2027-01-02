@@ -1,12 +1,12 @@
-"""web 三件套异步化测试（对标 Claude Code 的非阻塞 web 工具）。
+"""web 工具异步化测试（对标 Claude Code 的非阻塞 web 工具）。
 
-背景：web_fetch/web_search/weather 原实现是 async 壳套同步 I/O
+背景：web_fetch/web_search 原实现是 async 壳套同步 I/O
 （requests / DDGS 直接在事件循环里跑），多 Agent 并行时一个网页抓取
 会拖停全部子代理——与本项目"多 Agent 并发"的核心卖点直接冲突。
 
 契约：
 1. 非阻塞：两个 web 调用并发执行，总耗时 << 串行耗时（旧实现必红的判据）；
-2. 行为保持：SSRF 重定向拦截、正文解析、wttr.in JSON 解析在重构后不变。
+2. 行为保持：SSRF 重定向拦截、正文解析在重构后不变。
 
 所有测试零真实网络：HTTP 层用 monkeypatch 的假响应，DNS 用 localhost
 黑名单（纯字符串判断）或整体旁路。
@@ -20,7 +20,6 @@ import httpx
 import pytest
 
 from mini_claude.tools.web_fetch import WebFetchTool
-from mini_claude.tools.weather import WeatherTool
 from mini_claude.tools.web_search import WebSearchTool
 
 HTML = (
@@ -29,32 +28,6 @@ HTML = (
     "<p>hello world content line two</p>"
     "</main></body></html>"
 )
-
-WEATHER_JSON = {
-    "current_condition": [
-        {
-            "temp_C": "20",
-            "FeelsLikeC": "19",
-            "weatherDesc": [{"value": "Sunny"}],
-            "humidity": "60",
-            "winddir16Point": "NE",
-            "windspeedKmph": "12",
-            "visibility": "10",
-            "uvIndex": "5",
-        }
-    ],
-    "weather": [
-        {
-            "date": "2026-09-28",
-            "maxtempC": "22",
-            "mintempC": "15",
-            "avgtempC": "18",
-            "hourly": [{"weatherDesc": [{"value": "Clear"}]} for _ in range(8)],
-            "astronomy": [{"sunshine_hours": "8.0"}],
-        }
-    ],
-    "nearest_area": [{"areaName": [{"value": "Changsha"}], "country": [{"value": "China"}]}],
-}
 
 
 def _httpx_resp(
@@ -168,23 +141,6 @@ def _make_fake_ddgs_module(sleep: float):
 
     module = SimpleNamespace(DDGS=FakeDDGS)
     return module
-
-
-@pytest.mark.asyncio
-async def test_weather_json_contract(monkeypatch):
-    """weather 走 httpx.AsyncClient：wttr.in JSON 解析行为保持"""
-
-    async def fake_get(self, url, **kwargs):
-        return _httpx_resp(json_data=WEATHER_JSON, url=str(url))
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
-
-    tool = WeatherTool()
-    output = await tool.execute("Changsha", days=1)
-
-    assert "Weather for Changsha, China" in output
-    assert "Temperature: 20°C" in output
-    assert "2026-09-28" in output
 
 
 @pytest.mark.asyncio

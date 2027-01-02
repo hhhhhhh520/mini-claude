@@ -8,7 +8,9 @@ from mini_claude.config.settings import Settings
 class TestWorkspaceDefault:
     """workspace_root 默认值与归一化。"""
 
-    def test_default_is_cwd_relative_workspace(self):
+    def test_default_is_cwd_relative_workspace(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("WORKSPACE_ROOT", raising=False)
+        monkeypatch.chdir(tmp_path)
         settings = Settings()
         assert settings.workspace_root == os.path.abspath("./workspace")
         assert "my project" not in settings.workspace_root

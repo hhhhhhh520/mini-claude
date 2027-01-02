@@ -5,15 +5,15 @@
 **迷你版 Claude Code** — 工具调用 + 主从多 Agent 并发，在一个 CLI 里跑完整开发循环。
 
 [![Python](https://img.shields.io/badge/Python-3.10--3.12-blue)](https://www.python.org)
-[![Tests](https://img.shields.io/badge/Tests-2383%20collected-brightgreen)](tests/)
-[![Tools](https://img.shields.io/badge/Tools-18%20core%20%2F%2031%20total-orange)](#可用工具31个默认精炼暴露18个核心工具)
+[![Tests](https://img.shields.io/badge/Tests-1673%20collected-brightgreen)](tests/)
+[![Tools](https://img.shields.io/badge/Tools-18%20core%20%2F%2026%20total-orange)](#可用工具26个默认精炼暴露18个核心工具)
 [![Models](https://img.shields.io/badge/Models-Claude%20%7C%20OpenAI%20%7C%20Gemini%20%7C%20DeepSeek%20%7C%20Ollama-green)](#特性)
 
 </div>
 
 ## 特性
 
-- **工具调用**：默认向主模型暴露 **18 个高信噪比核心编程工具**（总注册 31 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、仓库符号骨架（`repo_map`）、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、计划审批、任务清单及子 Agent 探索/执行；同一轮连续只读工具经 `asyncio.gather` 自动并发提速并保序回传
+- **工具调用**：默认向主模型暴露 **18 个高信噪比核心编程工具**（总注册 26 个，设 `EXPOSE_ALL_TOOLS=true` 可展开全量），涵盖文件读写编辑、仓库符号骨架（`repo_map`）、递归代码检索、命令与后台任务、Web 抓取、持久记忆保存、计划审批、任务清单及子 Agent 探索/执行；同一轮连续只读工具经 `asyncio.gather` 自动并发提速并保序回传
 - **原地交互审批 + 彩色 Diff + 即时语法诊断**：确认级命令/路径/MCP 调用不再中断整轮对话，支持终端原地 `y`（放行本次）/ `a`（会话放行）/ `n [理由]`（拒绝并把原因直接反馈模型调整方案）；`edit_file`/`write_file` 落盘后自动渲染彩色统一 Diff（`+N -M`），内置 Stale File Guard 拦截外部并发修改，并对 `.py`/`.json`/`.toml` 自动附带 `[Diagnostics]` 即时语法校验
 - **Prompt Caching + 思考流 + 成本追踪 + 多模态**：系统提示按"静态指令/技能在前、易变 Hook 上下文在后"排列并自动为 Claude 注入 `cache_control` 断点；实时统计流式 `usage`（含 cached/reasoning tokens）与会话费用（底部状态栏 + `/cost`）；支持思考模型 `[Thinking]` 淡色流式输出，支持 `@image` / `--image` 多模态图片输入
 - **Git 上下文 + 两阶段上下文治理**：`<git_context>` 自动感知当前分支、脏文件与近期提交；超长工具输出按头 72%+尾 28% 截取并将完整原文落盘 `<工作区>/.mini-claude/tool-outputs/`；预算告警前先跑零 LLM 成本 Micro-Compact 折叠早期大工具输出，仍超限再触发摘要压缩
@@ -35,7 +35,7 @@
 - **多工作目录**：`/add-dir <目录>` 会话级追加工作根（路径校验对所有已注册根放行，保护路径与穿越检查不放松）
 - **后台任务**：`run_background` 输出落盘，`task_output`/`task_kill` 读取与终止（对齐 BashOutput/KillShell）
 - **模型热切换与思考深度**：`/model <name>` 会话内即时切换（含子代理），`.env` 默认值不动；`/think [off|low|high|auto]` 动态切换思考深度并在状态栏实时可见（适配本地 Spark-X2.6 / `llama-server`、Claude、Ollama 等思考模型）
-- **测试规模**：2383 个测试用例（实测 `--collect-only` 收集数）
+- **测试规模**：1673 个测试用例（实测 `--collect-only` 收集数）
 
 ## 安装
 
@@ -43,16 +43,14 @@
 # 基础安装（CLI + 主 Agent 循环）
 pip install -e .
 
-# 推荐：一次装全（测试/搜索/向量/追踪/健康服务）
-pip install -e ".[dev,web,vector,tracing,server]"
+# 推荐：一次装全（测试/Web搜索/MCP）
+pip install -e ".[dev,web,mcp]"
 
 # 开发/改代码：带依赖锁合面，与 CI 的解析结果完全一致（constraints.txt 说明见文件头）
 pip install -e ".[dev]" -c constraints.txt
 ```
 
-缺件时命令会给中文指引而非 traceback：
-`web_search` 需 `[web]`，`trace --enable` 需 `[tracing]`，
-`serve-health` 需 `[server]`，向量记忆需 `[vector]`。
+缺件时命令会给中文指引而非 traceback：`web_search` 需 `[web]`，MCP 客户端需 `[mcp]`。
 
 ## 使用
 
@@ -119,9 +117,9 @@ mini-claude 支持多个 Agent 安全地并行开发同一个项目：
 ```
 ┌─────────────────────────────────────────────────────┐
 │                    主 Agent                          │
-│  (接收用户请求，规划任务，启动子Agent，汇总结果)      │
+│  (接收用户请求，拆分任务，派发子Agent，汇总结果)      │
 └─────────────────┬───────────────────────────────────┘
-                  │ plan_parallel → execute_parallel
+                  │ spawn_agent / spawn_parallel + task_update(owner=...)
         ┌─────────┼─────────┬─────────┐
         ▼         ▼         ▼         ▼
    ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌─────────┐
@@ -130,39 +128,10 @@ mini-claude 支持多个 Agent 安全地并行开发同一个项目：
    └─────────┘ └─────────┘ └─────────┘ └─────────┘
 ```
 
-### 智能并行执行
+### 子 Agent 派发与任务依赖（Task v2）
 
-使用 `plan_parallel` 和 `execute_parallel` 实现智能并行：
-
-```
-> 并行开发三个API模块：
-1. 创建 src/api/user.py - 用户API
-2. 创建 src/api/product.py - 产品API
-3. 创建 src/api/order.py - 订单API
-```
-
-LLM 会自动调用：
-1. `plan_parallel` - 分析依赖关系，检测文件冲突
-2. `execute_parallel` - 按依赖层级并行执行
-3. `aggregate_results` - 自动汇总所有结果
-
-### 依赖管理
-
-支持任务依赖声明：
-
-```json
-{
-  "id": "task_1",
-  "description": "创建数据库模型",
-  "target_files": ["models.py"]
-},
-{
-  "id": "task_2",
-  "description": "创建API路由",
-  "target_files": ["routes.py"],
-  "depends_on": ["task_1"]  // 等待 task_1 完成
-}
-```
+- **轻量探索 / 定向改动**：主 Agent 调用 `spawn_agent(task=..., wait=true)` 同步带回结论，或设 `wait=false` 并行派发多个子 Agent 后用 `get_result` 收集。
+- **多任务依赖协同**：结合 `task_create` / `task_update(blocked_by=[...], owner=<agent_id>)` 声明依赖关系（内置防环校验）并委派给独立子 Agent，清单自动落盘 `<工作区>/.mini-claude/tasks.json`。
 
 ### 文件锁机制
 
@@ -182,16 +151,16 @@ Use 'force_write' to overwrite.
 
 使用 `force_write` 工具可以强制覆盖（谨慎使用）。
 
-### 并行工具一览
+### 协作与锁工具一览
 
 | 工具 | 功能 |
 |------|------|
-| `plan_parallel` | 规划并行任务，分析依赖，检测冲突 |
-| `execute_parallel` | 执行并行任务，自动汇总结果 |
-| `parallel_status` | 查看执行进度和状态 |
-| `aggregate_results` | 汇总所有任务结果 |
-| `list_locks` | 查看所有活跃的文件锁 |
-| `force_write` | 强制写入文件（忽略冲突） |
+| `spawn_agent` | 启动隔离上下文子 Agent（支持同步等待与后台并发） |
+| `get_result` | 收集后台子 Agent（`wait=false`）的执行结果 |
+| `spawn_parallel` | 一次性并行启动多个子 Agent（按需开启） |
+| `list_agents` | 查看所有活跃/已完成子 Agent 状态（按需开启） |
+| `list_locks` | 查看所有活跃的文件锁（按需开启） |
+| `force_write` | 强制写入文件，忽略锁冲突（按需开启） |
 
 ## Hooks 与权限
 
@@ -278,9 +247,9 @@ ANTHROPIC_API_KEY=your-claude-key
 GOOGLE_API_KEY=your-gemini-key
 ```
 
-## 可用工具（31个，默认精炼暴露18个核心工具）
+## 可用工具（26个，默认精炼暴露18个核心工具）
 
-> 主 Agent 默认仅暴露 18 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 31 个工具。
+> 主 Agent 默认仅暴露 18 个核心编程工具（`CORE_LLM_TOOLS` + 动态连接的 `mcp_*` 工具；存在活跃 Task v2 清单时自动附加 `task_*`）以降低 Schema Token 开销与小模型误选率；设 `EXPOSE_ALL_TOOLS=true` 可暴露全部 26 个工具。
 
 ### 文件操作与代码检索 (9个)
 | 工具 | 功能 |
@@ -303,12 +272,11 @@ GOOGLE_API_KEY=your-gemini-key
 | `task_output` | 读取后台任务输出（对齐 BashOutput，支持 `wait_seconds` 阻塞等待避免空轮询） |
 | `task_kill` | 终止后台任务（对齐 KillShell） |
 
-### Web (3个)
+### Web (2个)
 | 工具 | 功能 |
 |------|------|
 | `web_search` | Web搜索 |
 | `web_fetch` | 抓取网页正文（含 SSRF 防护） |
-| `weather` | 天气查询 |
 
 ### 持久记忆与计划模式 (2个)
 | 工具 | 功能 |
@@ -325,17 +293,13 @@ GOOGLE_API_KEY=your-gemini-key
 | `task_list` | 列出全部任务（状态/owner/依赖） |
 | `task_get` | 查看单个任务详情 |
 
-### Agent协作 (8个)
+### Agent协作 (4个)
 | 工具 | 功能 |
 |------|------|
 | `spawn_agent` | 启动隔离上下文子Agent执行代码探索调研或定向修改（默认 `wait=true` 同步等待并直接返回结论；兼容 `general-purpose` 及 `.mini-claude/agents/*.md` 自定义类型） |
 | `get_result` | 获取后台子Agent（`wait=false`）执行结果 |
 | `spawn_parallel` | 并行启动多个子Agent（按需开启） |
 | `list_agents` | 查看所有子Agent状态（按需开启） |
-| `plan_parallel` | 规划并行任务（智能依赖拓扑模式，按需开启） |
-| `execute_parallel` | 执行并行任务并自动汇总（按需开启） |
-| `parallel_status` | 查看并行执行状态（按需开启） |
-| `aggregate_results` | 汇总并行任务结果（按需开启） |
 
 ## 架构
 
@@ -358,16 +322,16 @@ mini-claude/
 ├── src/mini_claude/
 │   ├── cli/          # CLI入口 + REPL + 原地审批 + 补全/@file/!shell + 模块化斜杠命令
 │   ├── agent/        # Agent核心（精简 LangGraph 状态机 + 并行只读批量执行 + 子代理管理）
-│   ├── tools/        # 工具层（31个注册工具，默认暴露18个核心工具，含 repo_map）
+│   ├── tools/        # 工具层（26个注册工具，默认暴露18个核心工具，含 repo_map）
 │   ├── mcp/          # MCP客户端（stdio + streamable HTTP + OAuth 2.0）
 │   ├── hooks/        # Hooks十事件调度与执行器
 │   ├── permissions/  # 四模式 + Tool(specifier) 细粒度权限裁决
 │   ├── skills/       # Skills系统（加载/注册/调用）
 │   ├── llm/          # LLM抽象层 + Prompt Caching + 思考流 + 成本追踪 + 系统提示词装配
 │   ├── config/       # Pydantic分层配置管理
-│   ├── monitoring/   # 指标、健康检查与 OpenTelemetry 追踪
+│   ├── monitoring/   # 本地健康检查与模型错误分类
 │   └── utils/        # 安全分级、文件防覆盖、即时语法诊断、Git/骨架提取、Micro-Compact、文件锁等
-└── tests/            # 测试套件（2383 个用例）
+└── tests/            # 测试套件（1673 个用例）
 ```
 
 ## License

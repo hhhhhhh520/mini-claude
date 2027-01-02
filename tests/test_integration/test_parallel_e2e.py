@@ -1,95 +1,12 @@
-"""Parallel execution integration tests."""
+"""Parallel execution integration tests (file lock + subagent manager)."""
 
 import pytest
 import asyncio
 import tempfile
 import os
 
-from mini_claude.agent.coordinator import (
-    parallel_coordinator,
-    TaskPriority,
-    TaskStatus,
-)
 from mini_claude.agent.subagent import subagent_manager, AgentStatus
 from mini_claude.utils.file_lock import file_lock_manager
-
-
-class TestParallelCoordination:
-    """测试并行协调器"""
-
-    def setup_method(self):
-        """每个测试前重置协调器状态"""
-        parallel_coordinator.tasks.clear()
-        parallel_coordinator.results.clear()
-
-    @pytest.mark.asyncio
-    async def test_add_task(self):
-        """测试添加任务"""
-        task = await parallel_coordinator.add_task(
-            task_id="test_1",
-            description="测试任务1",
-            target_files=["file1.py", "file2.py"],
-            dependencies=[],
-            priority=TaskPriority.HIGH,
-        )
-
-        assert task.id == "test_1"
-        assert task.status == TaskStatus.PENDING
-        assert len(task.target_files) == 2
-
-    @pytest.mark.asyncio
-    async def test_task_dependencies(self):
-        """测试任务依赖"""
-        # 添加有依赖关系的任务
-        await parallel_coordinator.add_task(
-            task_id="task_a",
-            description="任务A",
-            dependencies=[],
-        )
-        await parallel_coordinator.add_task(
-            task_id="task_b",
-            description="任务B",
-            dependencies=["task_a"],
-        )
-
-        # 验证依赖关系
-        assert "task_a" in parallel_coordinator.tasks["task_b"].dependencies
-
-    @pytest.mark.asyncio
-    async def test_analyze_dependencies(self):
-        """测试依赖分析"""
-        # 创建依赖图: A -> B -> C
-        await parallel_coordinator.add_task("task_a", "A", dependencies=[])
-        await parallel_coordinator.add_task("task_b", "B", dependencies=["task_a"])
-        await parallel_coordinator.add_task("task_c", "C", dependencies=["task_b"])
-
-        # 分析依赖
-        levels = parallel_coordinator.analyze_dependencies()
-
-        # 验证层级
-        assert len(levels) == 3
-        assert "task_a" in levels["level_0"]  # 第一层
-        assert "task_b" in levels["level_1"]  # 第二层
-        assert "task_c" in levels["level_2"]  # 第三层
-
-    @pytest.mark.asyncio
-    async def test_get_ready_tasks(self):
-        """测试获取就绪任务"""
-        await parallel_coordinator.add_task("task_a", "A", dependencies=[])
-        await parallel_coordinator.add_task("task_b", "B", dependencies=["task_a"])
-
-        # 初始状态：只有 task_a 就绪
-        ready = parallel_coordinator.get_ready_tasks()
-        assert len(ready) == 1
-        assert ready[0].id == "task_a"
-
-        # 标记 task_a 完成
-        parallel_coordinator.tasks["task_a"].status = TaskStatus.COMPLETED
-
-        # 现在 task_b 就绪
-        ready = parallel_coordinator.get_ready_tasks()
-        assert len(ready) == 1
-        assert ready[0].id == "task_b"
 
 
 class TestFileLockManager:

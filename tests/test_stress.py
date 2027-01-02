@@ -23,10 +23,6 @@ from typing import Any, Callable, Dict, List, Optional
 
 import pytest
 
-from mini_claude.agent.coordinator import (
-    ParallelCoordinator,
-    TaskStatus,
-)
 from mini_claude.agent.subagent import AgentStatus, SubAgentManager
 from mini_claude.config.settings import settings
 from mini_claude.utils.file_lock import file_lock_manager
@@ -450,15 +446,6 @@ def clean_subagent_manager():
     manager.clear()
 
 
-@pytest.fixture
-async def clean_coordinator():
-    """Create a clean coordinator for each test."""
-    coordinator = ParallelCoordinator(max_agents=settings.max_sub_agents)
-    await coordinator.clear()
-    yield coordinator
-    await coordinator.clear()
-
-
 # =============================================================================
 # Stress Tests: Concurrent Session Creation
 # =============================================================================
@@ -725,24 +712,6 @@ class TestResourceLimits:
         results = clean_subagent_manager.get_completed_results()
         assert len(results) == max_agents + 5
 
-    @pytest.mark.asyncio
-    async def test_task_queue_overflow(self, clean_coordinator):
-        """Test handling of task queue overflow."""
-        # Add many tasks
-        for i in range(100):
-            await clean_coordinator.add_task(
-                task_id=f"task_{i}",
-                description=f"Task {i}",
-                dependencies=[],
-            )
-
-        # All tasks should be accepted
-        assert len(clean_coordinator.tasks) == 100
-
-        # Ready tasks should be all of them (no dependencies)
-        ready = clean_coordinator.get_ready_tasks()
-        assert len(ready) == 100
-
 
 # =============================================================================
 # Stress Tests: Error Recovery
@@ -774,26 +743,6 @@ class TestErrorRecovery:
         # Should have some failures but mostly success
         assert metrics.successful_requests > metrics.total_requests * 0.8
         assert metrics.failed_requests > 0
-
-    @pytest.mark.asyncio
-    async def test_cascading_failure_prevention(self, clean_coordinator):
-        """Test that cascading failures are prevented."""
-        # Create dependency chain
-        await clean_coordinator.add_task("task_a", "A", dependencies=[])
-        await clean_coordinator.add_task("task_b", "B", dependencies=["task_a"])
-        await clean_coordinator.add_task("task_c", "C", dependencies=["task_b"])
-
-        # Mark first task as failed
-        await clean_coordinator.mark_task_running("task_a")
-        await clean_coordinator.mark_task_failed("task_a", "Simulated failure")
-
-        # Dependent tasks should still be pending
-        assert clean_coordinator.tasks["task_b"].status == TaskStatus.PENDING
-        assert clean_coordinator.tasks["task_c"].status == TaskStatus.PENDING
-
-        # Get ready tasks should return empty (task_b depends on failed task_a)
-        ready = clean_coordinator.get_ready_tasks()
-        assert len(ready) == 0
 
 
 # =============================================================================

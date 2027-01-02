@@ -73,16 +73,11 @@ class TestActChainBridge:
                 record_failure=lambda *a, **k: None,
             )
         )
-        metrics = SimpleNamespace(record_tool_call=lambda *a, **k: None)
-        import contextlib
-
         messages = []
         _, state_update = await execute_single_tool(
             "exit_plan_mode",
             {"plan": "分步计划"},
             degr,
-            metrics,
-            lambda *a, **k: contextlib.nullcontext(),
             messages,
             tool_call_id="c1",
         )

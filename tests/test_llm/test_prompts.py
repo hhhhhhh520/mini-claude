@@ -168,7 +168,7 @@ class TestPlanningPrompt:
         prompt = get_planning_prompt("Test")
         assert "read_file" in prompt
         assert "write_file" in prompt
-        assert "plan_parallel" in prompt
+        assert "spawn_agent" in prompt
 
 
 class TestFeatureVersions:
@@ -1112,4 +1112,4 @@ class TestPlanningPromptSanitization:
         prompt = get_planning_prompt("Test task")
         assert "read_file" in prompt
         assert "write_file" in prompt
-        assert "plan_parallel" in prompt
+        assert "spawn_agent" in prompt

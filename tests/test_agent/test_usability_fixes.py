@@ -305,20 +305,12 @@ class TestProtocolAndUXFixes:
         monkeypatch.setattr(settings, "workspace_root", str(tmp_path))
         degr = MagicMock()
         degr.tool.should_skip.return_value = False
-        metrics = MagicMock()
-
-        def dummy_trace(*a, **kw):
-            from contextlib import nullcontext
-
-            return nullcontext()
 
         # 空字符串应放行
         msgs_ok, upd_ok = await execute_single_tool(
             "write_file",
             {"path": str(tmp_path / "__init__.py"), "content": ""},
             degr,
-            metrics,
-            dummy_trace,
             [],
             tool_call_id="tc_empty",
         )
@@ -332,8 +324,6 @@ class TestProtocolAndUXFixes:
             "write_file",
             {"path": str(tmp_path / "missing.py")},
             degr,
-            metrics,
-            dummy_trace,
             [],
             tool_call_id="tc_missing",
         )
@@ -639,10 +629,10 @@ class TestCoreFundamentalsUpgrade:
         with_tasks = {t["name"] for t in get_llm_tools(expose_all=False, include_tasks=True)}
         assert {"task_create", "task_update", "task_list", "task_get"}.issubset(with_tasks)
 
-        # 全量注册表与 expose_all=True 保持全部 29 个工具不丢失
+        # 全量注册表与 expose_all=True 保持全部 26 个已注册工具不丢失
         all_names = {t["name"] for t in get_llm_tools(expose_all=True)}
         assert all_names == {t["name"] for t in get_all_tools()}
-        assert "weather" in all_names and len(all_names) >= 29
+        assert "spawn_parallel" in all_names and "list_locks" in all_names and len(all_names) == 26
 
     @pytest.mark.asyncio
     async def test_spawn_agent_accepts_general_purpose_alias_and_returns_result_by_default(

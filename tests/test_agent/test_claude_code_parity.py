@@ -221,16 +221,15 @@ class TestConcurrencyAndContextHygiene:
 
         degr = MagicMock()
         degr.tool.should_skip.return_value = False
-        metrics = MagicMock()
 
         tool_calls = [
             {"id": "c1", "name": "read_file", "args": {"path": "a.py"}},
             {"id": "c2", "name": "read_file", "args": {"path": "b.py"}},
             {"id": "c3", "name": "read_file", "args": {"path": "c.py"}},
         ]
-        msgs, early, ok, _ = await act_mod._execute_tools(tool_calls, degr, metrics, [], span=None)
+        msgs, early, _ = await act_mod._execute_tools(tool_calls, degr, [])
 
-        assert early is None and ok is True
+        assert early is None
         assert [m.tool_call_id for m in msgs] == ["c1", "c2", "c3"]
         assert [m.content for m in msgs] == ["ok:a.py", "ok:b.py", "ok:c.py"]
         assert peak_active == 3, f"并发只读工具退化为非满并发执行（峰值并发={peak_active}）"
@@ -421,17 +420,6 @@ class TestInlineApprovalAndDisplay:
 
         degr = MagicMock()
         degr.tool.should_skip.return_value = False
-        metrics = MagicMock()
-
-        def dummy_trace(*a, **kw):
-            class _Ctx:
-                def __enter__(self):
-                    return None
-
-                def __exit__(self, *args):
-                    return False
-
-            return _Ctx()
 
         # 用需要确认的命令 `echo hi > out.txt`（confirm 级）测试原地审批三路径
         seen_requests = []
@@ -447,8 +435,6 @@ class TestInlineApprovalAndDisplay:
                 "run_command",
                 {"command": "echo hi > out.txt"},
                 degr,
-                metrics,
-                dummy_trace,
                 [],
                 tool_call_id="tc_deny",
             )
@@ -471,8 +457,6 @@ class TestInlineApprovalAndDisplay:
                 "run_command",
                 {"command": "echo once > out_once.txt"},
                 degr,
-                metrics,
-                dummy_trace,
                 [],
                 tool_call_id="tc_once1",
             )
@@ -483,8 +467,6 @@ class TestInlineApprovalAndDisplay:
                 "run_command",
                 {"command": "echo once > out_once.txt"},
                 degr,
-                metrics,
-                dummy_trace,
                 [],
                 tool_call_id="tc_once2",
             )
@@ -505,8 +487,6 @@ class TestInlineApprovalAndDisplay:
                 "run_command",
                 {"command": "echo sess > out_sess.txt"},
                 degr,
-                metrics,
-                dummy_trace,
                 [],
                 tool_call_id="tc_s1",
             )
@@ -514,8 +494,6 @@ class TestInlineApprovalAndDisplay:
                 "run_command",
                 {"command": "echo sess > out_sess.txt"},
                 degr,
-                metrics,
-                dummy_trace,
                 [],
                 tool_call_id="tc_s2",
             )

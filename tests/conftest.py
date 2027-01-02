@@ -4,7 +4,6 @@ Provides:
 - pytest markers: unit, integration, e2e
 - E2ETestRunner for real API tests
 - Common fixtures for testing
-- ApplicationContext fixtures for dependency injection
 """
 
 import gc
@@ -239,22 +238,6 @@ def real_session_manager(temp_dir):
 
 
 @pytest.fixture
-def mock_vector_store():
-    """Create a mock vector store for testing."""
-
-    store = MagicMock()
-    store.count.return_value = 0
-    store.get_stats.return_value = {
-        "db_type": "mock",
-        "document_count": 0,
-    }
-    store.search_similar.return_value = []
-    store.add_batch.return_value = True
-    store.delete_by_id.return_value = True
-    return store
-
-
-@pytest.fixture
 def e2e_runner():
     """Get E2E test runner (mock mode by default)."""
     return get_e2e_runner(use_real_api=False)
@@ -279,64 +262,6 @@ def sample_messages():
 def sample_user_input():
     """Sample user input for testing."""
     return "Create a simple Python hello world script"
-
-
-# =============================================================================
-# ApplicationContext Fixtures
-# =============================================================================
-
-
-@pytest.fixture
-def app_context():
-    """Create a fresh ApplicationContext for testing.
-
-    Automatically resets after each test.
-    """
-    from mini_claude.context import ApplicationContext, reset_context
-
-    reset_context()
-    ctx = ApplicationContext()
-    yield ctx
-    reset_context()
-
-
-@pytest.fixture
-def isolated_app_context():
-    """Create an isolated context that doesn't affect global state.
-
-    Use this for tests that need to mock specific components.
-    """
-    from mini_claude.context import ApplicationContext
-
-    ctx = ApplicationContext()
-    yield ctx
-
-
-@pytest.fixture
-def mock_metrics_collector():
-    """Create a mock MetricsCollector for testing."""
-    from mini_claude.monitoring.metrics import MetricsCollector
-
-    mock = MagicMock(spec=MetricsCollector)
-    mock.record_request_start.return_value = 0.0
-    mock.record_request_end.return_value = None
-    mock.record_token_usage.return_value = None
-    mock.record_tool_call.return_value = None
-    mock.get_metrics.return_value = "# mock metrics"
-    mock.get_summary.return_value = {}
-    return mock
-
-
-@pytest.fixture
-def mock_alert_manager():
-    """Create a mock AlertManager for testing."""
-    from mini_claude.monitoring.alerts import AlertManager
-
-    mock = MagicMock(spec=AlertManager)
-    mock.add_rule.return_value = None
-    mock.add_handler.return_value = None
-    mock.check.return_value = []
-    return mock
 
 
 @pytest.fixture
@@ -373,19 +298,6 @@ def mock_rate_limiter():
     mock.acquire.return_value = True
     mock.release.return_value = None
     return mock
-
-
-@pytest.fixture
-def context_with_mocked_metrics(mock_metrics_collector):
-    """Create a context with mocked metrics collector."""
-    from mini_claude.context import init_context
-
-    ctx = init_context(metrics_collector=mock_metrics_collector)
-    yield ctx
-
-    from mini_claude.context import reset_context
-
-    reset_context()
 
 
 # =============================================================================

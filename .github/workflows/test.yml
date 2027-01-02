@@ -170,9 +170,12 @@ jobs:
           pip install -e ".[dev]" -c constraints.txt
 
       - name: Run full regression suite
+        env:
+          OPENAI_BASE_URL: http://127.0.0.1:9
+          OPENAI_API_KEY: sk-unreachable-guard
+          LANGGRAPH_STRICT_MSGPACK: 'true'
         run: |
-          python scripts/run_regression.py --full --fail-on-regression
-        continue-on-error: true
+          python -m pytest tests/ -m "not e2e and not stress and not chaos" -v --tb=short --junitxml=reports/junit/regression-tests.xml
 
       - name: Upload regression reports
         if: always()
@@ -181,24 +184,6 @@ jobs:
           name: regression-reports
           path: reports/
           retention-days: 30
-
-      - name: Check for regressions
-        if: always()
-        run: |
-          python -c "
-          import json, glob, sys
-          # 注意：不能在 shell 里用 `[ -f reports/regression_*.json ]`——
-          # 通配符在 [ -f ] 内不展开，守卫恒为假，检测形同虚设。
-          files = glob.glob('reports/regression_*.json')
-          if not files:
-              print('::warning::未生成回归报告（回归套件可能未运行）')
-              sys.exit(0)
-          with open(files[0]) as f:
-              data = json.load(f)
-          if data.get('total_failed', 0) > 0:
-              print('::error::Regression tests failed: %d failures' % data['total_failed'])
-              sys.exit(1)
-          "
 
   # Job 5: Coverage report —— 每次 push/PR 都跑（与 integration job 同批修复的
   # "从不运行"盲区：原条件仅 pull_request，本仓库直推 master 等于从不触发）。

@@ -13,11 +13,6 @@ from mini_claude.config.settings import (
     unregister_config_callback,
     clear_config_callbacks,
 )
-from mini_claude.config.watcher import (
-    ConfigFileWatcher,
-    WatcherState,
-    get_config_watcher,
-)
 
 
 class TestConfigChange:
@@ -138,8 +133,8 @@ class TestSettingsReload:
         """Test that reload validates new configuration values."""
         with tempfile.TemporaryDirectory() as tmpdir:
             env_file = Path(tmpdir) / ".env"
-            # Write invalid config value
-            env_file.write_text("VECTOR_DB_TYPE=invalid_type\n")
+            # Write invalid config value (max_iterations must be 1..100)
+            env_file.write_text("MAX_ITERATIONS=999\n")
 
             settings = Settings()
             result = settings.reload(env_file=str(env_file))
@@ -331,150 +326,6 @@ class TestSettingsHelpers:
         assert changes[0].key == "log_level"
         assert changes[0].old_value == "INFO"
         assert changes[0].new_value == "DEBUG"
-
-
-class TestConfigFileWatcher:
-    """Tests for ConfigFileWatcher class."""
-
-    def test_watcher_creation(self):
-        """Test creating a ConfigFileWatcher instance."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env_file = Path(tmpdir) / ".env"
-            env_file.write_text("LOG_LEVEL=INFO\n")
-
-            settings = Settings()
-            watcher = ConfigFileWatcher(settings)
-
-            assert watcher.is_watching is False
-
-    def test_watcher_start_stop(self):
-        """Test starting and stopping the watcher."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env_file = Path(tmpdir) / ".env"
-            env_file.write_text("LOG_LEVEL=INFO\n")
-
-            settings = Settings()
-            # Pass env_file explicitly to watcher
-            watcher = ConfigFileWatcher(settings)
-            watcher._config_path = env_file  # Override path for testing
-
-            # Start watcher
-            assert watcher.start() is True
-            assert watcher.is_watching is True
-
-            # Stop watcher
-            watcher.stop()
-            assert watcher.is_watching is False
-
-    def test_watcher_nonexistent_file(self):
-        """Test watcher with non-existent file."""
-        settings = Settings()
-        watcher = ConfigFileWatcher(settings)
-        watcher._config_path = Path("/nonexistent/.env")  # Override path
-
-        assert watcher.start() is False
-        assert watcher.is_watching is False
-
-    def test_watcher_get_state(self):
-        """Test getting watcher state."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env_file = Path(tmpdir) / ".env"
-            env_file.write_text("LOG_LEVEL=INFO\n")
-
-            settings = Settings()
-            watcher = ConfigFileWatcher(settings)
-            watcher._config_path = env_file  # Override path
-
-            state = watcher.get_state()
-
-            assert isinstance(state, WatcherState)
-            assert state.enabled is False
-            assert state.watching is False
-
-    def test_watcher_check_now(self):
-        """Test immediate check for changes."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env_file = Path(tmpdir) / ".env"
-            env_file.write_text("LOG_LEVEL=INFO\n")
-
-            # Create settings with the env file path
-            settings = Settings()
-            settings.model_config["env_file"] = str(env_file)
-            watcher = ConfigFileWatcher(settings)
-
-            # The watcher should detect the file exists
-            assert watcher.check_now() is True
-
-    def test_watcher_config_path(self):
-        """Test getting config path from watcher."""
-        settings = Settings()
-        watcher = ConfigFileWatcher(settings)
-
-        assert watcher.config_path is not None
-
-
-class TestGlobalWatcherFunctions:
-    """Tests for global watcher functions."""
-
-    def test_get_config_watcher_singleton(self):
-        """Test that get_config_watcher returns a singleton."""
-        # Reset global watcher
-        import mini_claude.config.watcher as watcher_module
-
-        watcher_module._watcher = None
-
-        watcher1 = get_config_watcher()
-        watcher2 = get_config_watcher()
-
-        assert watcher1 is watcher2
-        watcher_module._watcher = None  # Cleanup
-
-    def test_start_stop_config_watcher(self):
-        """Test starting and stopping global watcher."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env_file = Path(tmpdir) / ".env"
-            env_file.write_text("LOG_LEVEL=INFO\n")
-
-            import mini_claude.config.watcher as watcher_module
-
-            watcher_module._watcher = None
-
-            settings = Settings()
-
-            # Create watcher with custom path
-            watcher = get_config_watcher(settings)
-            watcher._config_path = env_file  # Override path
-
-            # Start
-            result = watcher.start()
-            assert result is True
-
-            # Stop
-            watcher.stop()
-            assert watcher.is_watching is False
-
-            watcher_module._watcher = None  # Cleanup
-
-
-class TestWatcherState:
-    """Tests for WatcherState dataclass."""
-
-    def test_watcher_state_defaults(self):
-        """Test WatcherState default values."""
-        state = WatcherState()
-
-        assert state.enabled is False
-        assert state.watching is False
-        assert state.last_mtime == 0.0
-        assert state.last_check == 0.0
-
-    def test_watcher_state_custom_values(self):
-        """Test WatcherState with custom values."""
-        state = WatcherState(enabled=True, watching=True, last_mtime=12345.0)
-
-        assert state.enabled is True
-        assert state.watching is True
-        assert state.last_mtime == 12345.0
 
 
 class TestIntegration:

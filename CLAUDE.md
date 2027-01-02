@@ -5,7 +5,7 @@
 基于 LangGraph 状态机与 LiteLLM 统一接口的多 Agent CLI 编程助手。
 
 - **主循环**：`THINK → ACT → OBSERVE`（仅系统/LLM 故障进 `HANDLE_ERROR → RETRY`，普通工具报错经 `ToolMessage` 回流模型自纠）；同轮连续只读工具经 `asyncio.gather` 并发并保序回传
-- **模型与工具**：支持 Claude / OpenAI / DeepSeek / Gemini / Ollama 及本地 OpenAI 兼容端点；内置 Prompt Caching、流式 Usage/Cost、Thinking 流与多模态图片；31 个注册工具（默认暴露 18 个核心工具 `CORE_LLM_TOOLS` 含 `repo_map` + 动态 `mcp_*`，`EXPOSE_ALL_TOOLS=true` 展开全量）
+- **模型与工具**：支持 Claude / OpenAI / DeepSeek / Gemini / Ollama 及本地 OpenAI 兼容端点；内置 Prompt Caching、流式 Usage/Cost、Thinking 流与多模态图片；26 个注册工具（默认暴露 18 个核心工具 `CORE_LLM_TOOLS` 含 `repo_map` + 动态 `mcp_*`，`EXPOSE_ALL_TOOLS=true` 展开全量）
 - **交互与治理**：`ToolRegistry.execute` 单点收口 Hooks（10 事件）+ 权限（四模式 + 命令三级安全）+ 工具降级；REPL 支持原地审批（`y`/`a`/`n [理由]`）、彩色 Diff、补全、`@file`/`!cmd`、`/diff` `/undo` `/rewind` `/init` `/cost` `/map`；CLI 支持 `-p`/`-c`/`-r`/stdin/`--output-format`
 - **深入文档**：MCP OAuth 接入见 `docs/mcp-oauth-guide.md`，安装与命令速查见 `README.md`
 
@@ -84,6 +84,7 @@
 - 装包带锁合面：`pip install -e ".[dev]" -c constraints.txt`
 - `tests/test_integration` 在 CI 下以不可达 `OPENAI_BASE_URL` 运行，必须全 mock 不可打真网
 - `config/settings` 只允许 `settings/` 目录包，禁止再造同名 `.py` shim
+- **架构精简守卫**：禁止重新引入未接入的 DI 包装层（`context/`）、旧多节点图（`plan`/`reflect`/`check_completion`）、向量记忆/Prometheus/OTel/SMTP 告警/HTTP 探针服务与旧版并行拓扑工具（`plan_parallel`/`execute_parallel`）；CI 回归任务直接执行离线 `pytest`
 
 ## 问题修复与测试纪律
 

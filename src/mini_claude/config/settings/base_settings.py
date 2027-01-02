@@ -28,13 +28,6 @@ class ModelProvider(str, Enum):
     OLLAMA = "ollama"
 
 
-class VectorDBType(str, Enum):
-    """Supported vector database types."""
-
-    CHROMA = "chroma"
-    FAISS = "faiss"
-
-
 class Environment(str, Enum):
     """Supported environment types."""
 
@@ -110,10 +103,6 @@ class BaseEnvironmentSettings(BaseSettings):
     hooks_enabled: bool = Field(default=True)
     permissions_enabled: bool = Field(default=True)
 
-    # Config Hot Reload settings
-    config_watch_enabled: bool = Field(default=False)
-    config_watch_debounce_seconds: float = Field(default=1.0)
-
     @field_validator("environment")
     @classmethod
     def validate_environment(cls, v: str) -> str:
@@ -133,7 +122,6 @@ class BaseEnvironmentSettings(BaseSettings):
 # Expose common enums and types at module level
 __all__ = [
     "ModelProvider",
-    "VectorDBType",
     "Environment",
     "ConfigChange",
     "ConfigReloadResult",

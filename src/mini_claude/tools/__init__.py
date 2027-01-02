@@ -24,7 +24,6 @@ from .agent_spawn import (
 )
 from .web_search import WebSearchTool
 from .web_fetch import WebFetchTool
-from .weather import WeatherTool
 from .todos import TodoWriteTool, validate_todos
 from .memory_tool import MemorySaveTool
 from .plan_mode import ExitPlanModeTool
@@ -42,21 +41,6 @@ from .tasks import (
     set_session_tasks,
     reset_session_tasks,
 )
-from .parallel import (
-    PlanParallelTool,
-    ExecuteParallelTool,
-    ParallelStatusTool,
-    AggregateResultsTool,
-)
-from .health_check import (
-    ToolHealthChecker,
-    ToolHealthStatus,
-    ToolHealthResult,
-    ToolHealthSummary,
-    get_tool_health_checker,
-    check_tool_health,
-    check_all_tools_health,
-)
 from .cache import (
     ToolCache,
     CacheEntry,
@@ -64,20 +48,11 @@ from .cache import (
     get_tool_cache,
     reset_tool_cache,
 )
-from .dependencies import (
-    ToolDependency,
-    DependencyGraph,
-    DependencyType,
-    CyclicDependencyError,
-    get_dependency_graph,
-    reset_dependency_graph,
-)
 
 
-# 默认对主 Agent LLM 暴露的 15 个高信噪比核心编程工具（参考 Claude Code / pi 工具精简原则）：
-# 剔除非编程工具（weather）、底层锁调试（list_locks / force_write）及重叠的多套并行/任务工具，
-# 大幅降低每轮 Schema Token 开销与小模型选错工具的概率。
-# 全部工具仍注册在 ToolRegistry 中（execute_tool / 子代理白名单 / EXPOSE_ALL_TOOLS=true 完整可用）。
+# 默认对主 Agent LLM 暴露的 18 个高信噪比核心编程工具（参考 Claude Code / pi 工具精简原则）：
+# 剔除底层锁调试（list_locks / force_write）及重叠工具，降低每轮 Schema Token 开销与小模型选错率。
+# 全部 26 个工具仍注册在 ToolRegistry 中（execute_tool / 子代理白名单 / EXPOSE_ALL_TOOLS=true 完整可用）。
 CORE_LLM_TOOLS = frozenset(
     {
         "read_file",
@@ -147,50 +122,35 @@ def list_tools() -> List[str]:
 
 
 __all__ = [
-    # Base classes
     "BaseTool",
     "ToolRegistry",
     "tool_registry",
     "register_tool",
-    # File tools
     "ReadFileTool",
     "WriteFileTool",
     "EditFileTool",
     "ListDirTool",
     "SearchFilesTool",
     "SearchContentTool",
-    # Agent context functions
     "set_current_agent",
     "get_current_agent",
     "set_subagent_mode",
     "is_subagent_mode",
-    # Bash tools
     "RunCommandTool",
     "RunBackgroundTool",
     "TaskOutputTool",
     "TaskKillTool",
-    # Agent tools
     "SpawnAgentTool",
     "ListAgentsTool",
     "GetResultTool",
     "SpawnParallelTool",
-    # Parallel execution tools
-    "PlanParallelTool",
-    "ExecuteParallelTool",
-    "ParallelStatusTool",
-    "AggregateResultsTool",
-    # Web tools
     "WebSearchTool",
     "WebFetchTool",
-    "WeatherTool",
-    # Todos & Memory
     "TodoWriteTool",
     "validate_todos",
     "MemorySaveTool",
-    # Plan mode & Repo map
     "ExitPlanModeTool",
     "RepoMapTool",
-    # Tasks (v2)
     "TaskCreateTool",
     "TaskUpdateTool",
     "TaskListTool",
@@ -202,28 +162,11 @@ __all__ = [
     "get_session_tasks",
     "set_session_tasks",
     "reset_session_tasks",
-    # Health check
-    "ToolHealthChecker",
-    "ToolHealthStatus",
-    "ToolHealthResult",
-    "ToolHealthSummary",
-    "get_tool_health_checker",
-    "check_tool_health",
-    "check_all_tools_health",
-    # Cache
     "ToolCache",
     "CacheEntry",
     "CacheStats",
     "get_tool_cache",
     "reset_tool_cache",
-    # Dependencies
-    "ToolDependency",
-    "DependencyGraph",
-    "DependencyType",
-    "CyclicDependencyError",
-    "get_dependency_graph",
-    "reset_dependency_graph",
-    # Helper functions
     "CORE_LLM_TOOLS",
     "get_all_tools",
     "get_llm_tools",

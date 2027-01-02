@@ -12,7 +12,6 @@ organized by functional domain. Each submodule handles a specific area:
 from mini_claude.config.settings.base_settings import (
     Environment,
     ModelProvider,
-    VectorDBType,
     ConfigChange,
     ConfigReloadResult,
 )
@@ -32,7 +31,6 @@ __all__ = [
     # Enums and data classes
     "Environment",
     "ModelProvider",
-    "VectorDBType",
     "ConfigChange",
     "ConfigReloadResult",
     # Settings classes

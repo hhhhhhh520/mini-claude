@@ -26,7 +26,6 @@ from langchain_core.messages import HumanMessage, AIMessage
 from mini_claude.agent.state import (
     StopReason,
     create_initial_state,
-    ExecutionState,
 )
 from mini_claude.agent.graph import (
     build_agent_graph_no_checkpoint,
@@ -313,64 +312,6 @@ class TestSessionPersistenceAndRecovery:
         assert full["context"]["workspace"] == "/path/to/workspace"
         assert full["summary"] == summary
         assert full["token_count"] == 150
-
-    @pytest.mark.integration
-    def test_execution_state_persistence(self, session_manager):
-        """Test execution state save/load for recovery."""
-        # Create execution state
-        exec_state = ExecutionState(
-            current_node="act",
-            iteration_count=3,
-            last_error="Connection timeout",
-            pending_tools=["write_file"],
-            checkpoint_data={"config": {"thread_id": "test"}},
-        )
-
-        # Save execution state
-        session_manager.save_execution_state("interrupted-session", exec_state)
-
-        # Load execution state
-        loaded = session_manager.load_execution_state("interrupted-session")
-        assert loaded is not None
-        assert loaded.current_node == "act"
-        assert loaded.iteration_count == 3
-        assert loaded.last_error == "Connection timeout"
-
-    @pytest.mark.integration
-    def test_interrupted_session_listing(self, session_manager):
-        """Test listing sessions that were interrupted."""
-        # Create normal session
-        session_manager.save_session(
-            "normal-session",
-            [{"role": "user", "content": "Hello"}],
-        )
-
-        # Create interrupted session
-        exec_state = ExecutionState(
-            current_node="think",
-            iteration_count=2,
-        )
-        session_manager.save_execution_state("interrupted", exec_state)
-
-        # List interrupted sessions
-        interrupted = session_manager.list_interrupted_sessions()
-        assert len(interrupted) == 1
-        assert interrupted[0]["id"] == "interrupted"
-        assert interrupted[0]["current_node"] == "think"
-
-    @pytest.mark.integration
-    def test_session_deletion_with_state(self, session_manager):
-        """Test deleting session clears execution state."""
-        # Create session with execution state
-        exec_state = ExecutionState(current_node="act", iteration_count=1)
-        session_manager.save_execution_state("to-delete", exec_state)
-
-        # Clear execution state
-        session_manager.clear_execution_state("to-delete")
-
-        # Verify cleared
-        loaded = session_manager.load_execution_state("to-delete")
-        assert loaded is None
 
 
 # =============================================================================

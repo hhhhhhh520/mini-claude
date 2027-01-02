@@ -689,7 +689,7 @@ def get_system_prompt(provider: ModelProvider) -> str:
 1. Think through the problem before acting
 2. ALWAYS call tools - never output shell commands
 3. Wait for tool results before continuing
-4. For complex tasks, use plan_parallel then execute_parallel
+4. For complex multi-step or parallel work, delegate to sub-agents via spawn_agent
 5. Summarize what you've done when complete
 </instructions>
 
@@ -709,7 +709,7 @@ def get_system_prompt(provider: ModelProvider) -> str:
 1. Think through the problem before acting
 2. ALWAYS call tools - never output shell commands
 3. Wait for tool results before continuing
-4. For complex tasks, use plan_parallel then execute_parallel
+4. For complex multi-step or parallel work, delegate to sub-agents via spawn_agent
 5. Summarize what you've done when complete
 
 ## Critical Rules
@@ -726,7 +726,7 @@ Instructions:
 1. Think through the problem before acting
 2. ALWAYS call tools - never output shell commands
 3. Wait for tool results before continuing
-4. For complex tasks, use plan_parallel then execute_parallel
+4. For complex multi-step or parallel work, delegate to sub-agents via spawn_agent
 5. Summarize what you've done when complete
 
 Critical Rules:
@@ -743,7 +743,7 @@ Critical Rules:
 2. **在调用工具之前，先用简短的文字说明你要做什么**
 3. 必须使用工具完成任务，不要输出shell命令
 4. 等待工具返回结果后再继续
-5. 复杂任务使用 plan_parallel → execute_parallel
+5. 复杂或可并行拆解的任务，使用 spawn_agent 委派子 Agent 执行
 6. 完成后总结执行结果
 
 ## 重要提醒
@@ -834,8 +834,7 @@ Available tools:
 - read_file, write_file, edit_file: File operations
 - list_dir, search_files, search_content: Navigation
 - run_command: Execute shell commands (use sparingly)
-- plan_parallel, execute_parallel: Parallel task execution
-- spawn_agent: Launch sub-agents
+- spawn_agent, spawn_parallel: Launch sub-agents for parallel tasks
 
 IMPORTANT: Always prefer using tools over shell commands.
 

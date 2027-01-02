@@ -109,20 +109,14 @@ class HelpCommandHandler(CommandHandler):
 /think [off|low|high|auto] - Show or switch thinking depth (Spark-X2.6 / reasoning models)
 /status - Show session status (including token usage)
 /tokens - Show detailed token usage
-/metrics - Show Prometheus metrics
-/alerts - Show active alerts and alert status
 /reset - Clear conversation history
 /thread <id> - Switch to a new thread
 /resume <id> - Resume a saved thread (with checkpoint recovery)
-/interrupted - List interrupted sessions available for recovery
 /save [id] - Save current session
 /load <id> - Load a saved session
 /sessions - List saved sessions
 /profile - View or edit user profile
 /cache - View or manage tool cache
-/export-log [format] [path] - Export execution log (json/markdown/html)
-/reload-config - Reload configuration from .env file
-/config-watch [start|stop|status] - Manage config file watching
 /skills - List all available skills
 /skill <name> [args] - Invoke a skill
 /mcp [connect|disconnect|reload] - Manage MCP servers and tools

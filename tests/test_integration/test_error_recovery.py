@@ -293,23 +293,17 @@ class TestExtendedErrorRecovery:
             assert result["retry_count"] == 1
 
     @pytest.mark.asyncio
-    async def test_error_recovery_with_suggestion(self):
-        """Test error recovery with suggestion."""
-        from mini_claude.agent.suggestion import get_suggestion_engine
-
-        # Create state with specific error
+    async def test_error_recovery_with_hint(self):
+        """Test error recovery attaches actionable hint via classify_model_error."""
         state = create_initial_state("Read file")
-        state["errors"] = ["Tool read_file error: Permission denied"]
+        state["errors"] = ["Connection timed out after 10s"]
+        state["retry_count"] = 3
 
-        # Get suggestion
-        suggestion_engine = get_suggestion_engine()
-        suggestion = suggestion_engine.analyze_error("Permission denied")
+        result = await handle_error_node(state)
 
-        # Verify suggestion generated - Suggestion has title, description, actions
-        assert suggestion is not None
-        assert suggestion.title is not None, "建议标题不应为 None"
-        assert suggestion.description is not None, "建议描述不应为 None"
-        assert len(suggestion.title) > 0, "建议标题不应为空字符串"
+        assert result["stop_reason"] == StopReason.ERROR
+        assert len(result["messages"]) > 0
+        assert "网络" in result["messages"][0].content
 
     @pytest.mark.asyncio
     async def test_graceful_degradation_flow(self):

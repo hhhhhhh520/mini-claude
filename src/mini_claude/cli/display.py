@@ -20,73 +20,6 @@ class AgentStatus(Enum):
     FAILED = "failed"
 
 
-class SuggestionDisplay:
-    """Display suggestions using Rich panels."""
-
-    def __init__(self, console: Console):
-        self.console = console
-
-    def show_suggestion(self, suggestion) -> None:
-        """Display a single suggestion with Rich Panel.
-
-        Args:
-            suggestion: Suggestion object from suggestion module
-        """
-        # Import here to avoid circular dependency
-        from ..agent.suggestion import Priority
-
-        # Determine color based on priority
-        color_map = {
-            Priority.HIGH: "red",
-            Priority.MEDIUM: "yellow",
-            Priority.LOW: "blue",
-        }
-        color = color_map.get(suggestion.priority, "white")
-
-        # Build content
-        lines = [suggestion.description, ""]
-
-        if suggestion.actions:
-            lines.append("[bold]Suggested Actions:[/]")
-            for i, action in enumerate(suggestion.actions, 1):
-                lines.append(f"  {i}. {action}")
-            lines.append("")
-
-        if suggestion.command:
-            lines.append(f"[bold]Quick Command:[/] [cyan]{suggestion.command}[/]")
-
-        if suggestion.doc_link:
-            lines.append(
-                f"[bold]Documentation:[/] [link={suggestion.doc_link}]{suggestion.doc_link}[/]"
-            )
-
-        content = "\n".join(lines)
-
-        # Create panel with priority-based styling
-        self.console.print(
-            Panel(
-                content,
-                title=f"[bold {color}]💡 {suggestion.title}[/]",
-                border_style=color,
-                padding=(1, 2),
-            )
-        )
-
-    def show_suggestions(self, suggestions: List, title: str = "Suggestions") -> None:
-        """Display multiple suggestions.
-
-        Args:
-            suggestions: List of Suggestion objects
-            title: Panel title
-        """
-        if not suggestions:
-            return
-
-        self.console.print(f"\n[bold]{title}:[/]")
-        for suggestion in suggestions:
-            self.show_suggestion(suggestion)
-
-
 _WINDOWS_UTF8_CONFIGURED = False
 
 
@@ -134,7 +67,6 @@ class AgentDisplay:
         self._tool_args_truncated = False
         self._streamed = False  # Whether streaming text output was used in current turn
         self._quiet = False  # True in --json / programmatic mode to suppress visual panels
-        self._suggestion_display = SuggestionDisplay(self.console)
 
     def welcome(self):
         """Display welcome message."""
@@ -465,23 +397,6 @@ class AgentDisplay:
         from rich.prompt import Prompt
 
         return Prompt.ask(message)
-
-    def show_suggestion(self, suggestion) -> None:
-        """Display a suggestion with Rich Panel.
-
-        Args:
-            suggestion: Suggestion object from suggestion module
-        """
-        self._suggestion_display.show_suggestion(suggestion)
-
-    def show_suggestions(self, suggestions: List, title: str = "Suggestions") -> None:
-        """Display multiple suggestions.
-
-        Args:
-            suggestions: List of Suggestion objects
-            title: Panel title
-        """
-        self._suggestion_display.show_suggestions(suggestions, title)
 
 
 # Global display instance

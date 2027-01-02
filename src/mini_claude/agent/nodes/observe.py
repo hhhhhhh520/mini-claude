@@ -9,7 +9,6 @@ from ._shared import (
     AIMessage,
     ToolMessage,
     get_max_iterations,
-    trace_agent_node,
     logger,
 )
 
@@ -111,148 +110,123 @@ async def observe_node(state: AgentState) -> dict:
     4. 本步无工具调用且 LLM 给出了最终文本回复 → TASK_COMPLETE 直接结束
     5. 既无工具结果也无有效 AI 回复 → IDLE_LOOP 结束
     """
-    with trace_agent_node("observe", state["iteration"]) as span:
-        messages = list(state["messages"])
-        iteration = state["iteration"]
+    messages = list(state["messages"])
+    iteration = state["iteration"]
 
-        logger.debug("observe_node: starting", iteration=iteration)
+    logger.debug("observe_node: starting", iteration=iteration)
 
-        if span:
-            span.set_attribute("iteration", iteration)
+    # 1. 保留等待用户确认或 act_node 显式设置的系统/LLM 级错误
+    current_stop_reason = state.get("stop_reason", StopReason.CONTINUE)
+    if current_stop_reason == StopReason.WAITING_CONFIRMATION:
+        logger.debug("observe_node: preserving WAITING_CONFIRMATION state")
+        return {}
 
-        # 1. 保留等待用户确认或 act_node 显式设置的系统/LLM 级错误
-        current_stop_reason = state.get("stop_reason", StopReason.CONTINUE)
-        if current_stop_reason == StopReason.WAITING_CONFIRMATION:
-            logger.debug("observe_node: preserving WAITING_CONFIRMATION state")
-            if span:
-                span.set_attribute("waiting_confirmation", True)
-            return {}
+    if current_stop_reason == StopReason.ERROR:
+        logger.debug("observe_node: preserving act-level ERROR state")
+        return {}
 
-        if current_stop_reason == StopReason.ERROR:
-            logger.debug("observe_node: preserving act-level ERROR state")
-            if span:
-                span.set_attribute("has_errors", True)
-            return {}
+    # 2. 检查迭代限制
+    max_iter = get_max_iterations(state)
+    if iteration >= max_iter:
+        logger.debug("observe_node: max iterations reached")
+        return {"stop_reason": StopReason.MAX_ITERATIONS}
 
-        # 2. 检查迭代限制
-        max_iter = get_max_iterations(state)
-        if iteration >= max_iter:
-            logger.debug("observe_node: max iterations reached")
-            if span:
-                span.set_attribute("stop_reason", "max_iterations")
-            return {"stop_reason": StopReason.MAX_ITERATIONS}
+    # 3. 检查本步 act 产出的消息
+    last_ai, step_tool_results = _get_current_step_messages(messages)
+    has_tool_result = bool(step_tool_results)
 
-        # 3. 检查本步 act 产出的消息
-        last_ai, step_tool_results = _get_current_step_messages(messages)
-        has_tool_result = bool(step_tool_results)
+    if has_tool_result:
+        logger.debug("observe_node: has tool results, continuing", count=len(step_tool_results))
 
-        if span:
-            span.set_attribute("has_tool_result", has_tool_result)
+        # 子代理模式：成功的写文件操作后检查 SubagentStop hook 并收工；
+        # 若写文件本身报错（如 old_text 未匹配），让子代理继续自纠而非提前收工。
+        if state.get("is_subagent", False):
+            for msg in reversed(step_tool_results):
+                if getattr(msg, "name", None) in ("write_file", "edit_file"):
+                    if _is_tool_error_message(msg):
+                        break
+                    try:
+                        from ...hooks.dispatcher import get_hook_dispatcher
 
-        if has_tool_result:
-            logger.debug("observe_node: has tool results, continuing", count=len(step_tool_results))
-            if span:
-                span.set_attribute("stop_reason", "continue")
-
-            # 子代理模式：成功的写文件操作后检查 SubagentStop hook 并收工；
-            # 若写文件本身报错（如 old_text 未匹配），让子代理继续自纠而非提前收工。
-            if state.get("is_subagent", False):
-                for msg in reversed(step_tool_results):
-                    if getattr(msg, "name", None) in ("write_file", "edit_file"):
-                        if _is_tool_error_message(msg):
-                            break
-                        try:
-                            from ...hooks.dispatcher import get_hook_dispatcher
-
-                            (
-                                blocked,
-                                reason,
-                            ) = await get_hook_dispatcher().dispatch_subagent_stop(
-                                agent_id=state.get("thread_id", ""),
-                                agent_task=state.get("current_task", ""),
-                                result_summary=str(msg.content)[:500],
-                                thread_id=state.get("thread_id", ""),
-                            )
-                        except Exception as hook_err:
-                            logger.debug("subagent stop hook failed", error=str(hook_err))
-                            blocked, reason = False, ""
-                        if blocked:
-                            logger.debug(
-                                "observe_node: subagent stop blocked by hook", reason=reason
-                            )
-                            if span:
-                                span.set_attribute("subagent_stop_blocked", True)
-                            return {
-                                "messages": [
-                                    HumanMessage(
-                                        content=(
-                                            f"SubagentStop hook 阻断收工，请继续完成任务：{reason}"
-                                        ),
-                                        name="subagent_stop_hook",
-                                    )
-                                ],
-                                "stop_reason": StopReason.CONTINUE,
-                                "errors": [],
-                                "retry_count": 0,
-                            }
-                        logger.debug("observe_node: subagent completed write operation")
-                        if span:
-                            span.set_attribute("stop_reason", "subagent_complete")
+                        (
+                            blocked,
+                            reason,
+                        ) = await get_hook_dispatcher().dispatch_subagent_stop(
+                            agent_id=state.get("thread_id", ""),
+                            agent_task=state.get("current_task", ""),
+                            result_summary=str(msg.content)[:500],
+                            thread_id=state.get("thread_id", ""),
+                        )
+                    except Exception as hook_err:
+                        logger.debug("subagent stop hook failed", error=str(hook_err))
+                        blocked, reason = False, ""
+                    if blocked:
+                        logger.debug("observe_node: subagent stop blocked by hook", reason=reason)
                         return {
-                            "stop_reason": StopReason.TASK_COMPLETE,
+                            "messages": [
+                                HumanMessage(
+                                    content=(
+                                        f"SubagentStop hook 阻断收工，请继续完成任务：{reason}"
+                                    ),
+                                    name="subagent_stop_hook",
+                                )
+                            ],
+                            "stop_reason": StopReason.CONTINUE,
                             "errors": [],
                             "retry_count": 0,
                         }
-                    break
-
-            # 工具结果（含工具自身返回的可恢复 Error）直接交回 LLM 下一轮自主处理，
-            # 并清空历史系统级错误计数，避免之前偶发重试残留。
-            return {
-                "stop_reason": StopReason.CONTINUE,
-                "errors": [],
-                "retry_count": 0,
-            }
-
-        # 4. 本步无工具调用：若 LLM 给出了文本回复，本回合即完成
-        if last_ai is not None and (last_ai.content or "").strip():
-            # 只读探索/调研型子代理通过输出总结文本收工时，同样触发 SubagentStop hook
-            if state.get("is_subagent", False):
-                try:
-                    from ...hooks.dispatcher import get_hook_dispatcher
-
-                    blocked, reason = await get_hook_dispatcher().dispatch_subagent_stop(
-                        agent_id=state.get("thread_id", ""),
-                        agent_task=state.get("current_task", ""),
-                        result_summary=str(last_ai.content)[:500],
-                        thread_id=state.get("thread_id", ""),
-                    )
-                except Exception as hook_err:
-                    logger.debug("subagent stop hook failed", error=str(hook_err))
-                    blocked, reason = False, ""
-                if blocked:
+                    logger.debug("observe_node: subagent completed write operation")
                     return {
-                        "messages": [
-                            HumanMessage(
-                                content=f"SubagentStop hook 阻断收工，请继续完成任务：{reason}",
-                                name="subagent_stop_hook",
-                            )
-                        ],
-                        "stop_reason": StopReason.CONTINUE,
+                        "stop_reason": StopReason.TASK_COMPLETE,
                         "errors": [],
                         "retry_count": 0,
                     }
+                break
 
-            logger.debug("observe_node: AI returned final text response, completing turn")
-            if span:
-                span.set_attribute("stop_reason", "task_complete")
-            return {
-                "stop_reason": StopReason.TASK_COMPLETE,
-                "errors": [],
-                "retry_count": 0,
-            }
+        # 工具结果（含工具自身返回的可恢复 Error）直接交回 LLM 下一轮自主处理，
+        # 并清空历史系统级错误计数，避免之前偶发重试残留。
+        return {
+            "stop_reason": StopReason.CONTINUE,
+            "errors": [],
+            "retry_count": 0,
+        }
 
-        # 5. 真正的空转 - 既无工具结果也无有效 AI 回复
-        logger.debug("observe_node: no tool results and no AI reply, idle loop")
-        if span:
-            span.set_attribute("stop_reason", "idle_loop")
-        return {"stop_reason": StopReason.IDLE_LOOP}
+    # 4. 本步无工具调用：若 LLM 给出了文本回复，本回合即完成
+    if last_ai is not None and (last_ai.content or "").strip():
+        # 只读探索/调研型子代理通过输出总结文本收工时，同样触发 SubagentStop hook
+        if state.get("is_subagent", False):
+            try:
+                from ...hooks.dispatcher import get_hook_dispatcher
+
+                blocked, reason = await get_hook_dispatcher().dispatch_subagent_stop(
+                    agent_id=state.get("thread_id", ""),
+                    agent_task=state.get("current_task", ""),
+                    result_summary=str(last_ai.content)[:500],
+                    thread_id=state.get("thread_id", ""),
+                )
+            except Exception as hook_err:
+                logger.debug("subagent stop hook failed", error=str(hook_err))
+                blocked, reason = False, ""
+            if blocked:
+                return {
+                    "messages": [
+                        HumanMessage(
+                            content=f"SubagentStop hook 阻断收工，请继续完成任务：{reason}",
+                            name="subagent_stop_hook",
+                        )
+                    ],
+                    "stop_reason": StopReason.CONTINUE,
+                    "errors": [],
+                    "retry_count": 0,
+                }
+
+        logger.debug("observe_node: AI returned final text response, completing turn")
+        return {
+            "stop_reason": StopReason.TASK_COMPLETE,
+            "errors": [],
+            "retry_count": 0,
+        }
+
+    # 5. 真正的空转 - 既无工具结果也无有效 AI 回复
+    logger.debug("observe_node: no tool results and no AI reply, idle loop")
+    return {"stop_reason": StopReason.IDLE_LOOP}

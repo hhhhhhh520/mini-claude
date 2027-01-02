@@ -4,7 +4,8 @@ import pytest
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 
 from mini_claude.agent.state import AgentState, StopReason, create_initial_state
-from mini_claude.agent.nodes import think_node, should_continue_router
+from mini_claude.agent.nodes import think_node
+from mini_claude.agent.routers import route_after_observe
 
 
 # ========== AgentState Tests (15个) ==========
@@ -100,11 +101,11 @@ class TestAgentStateCreation:
 # ========== Router Tests (10个) ==========
 
 
-class TestShouldContinueRouter:
+class TestRouteAfterObserve:
     """测试路由器 - 10个测试用例"""
 
-    def test_router_should_continue_true(self):
-        """测试继续为True"""
+    def test_router_continue(self):
+        """测试继续为 continue"""
         state = AgentState(
             messages=[],
             current_task="test",
@@ -117,10 +118,10 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        assert should_continue_router(state) is True
+        assert route_after_observe(state) == "continue"
 
-    def test_router_should_continue_false(self):
-        """测试继续为False"""
+    def test_router_complete(self):
+        """测试任务完成为 complete"""
         state = AgentState(
             messages=[],
             current_task="test",
@@ -133,7 +134,7 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        assert should_continue_router(state) is False
+        assert route_after_observe(state) == "complete"
 
     def test_router_with_messages(self):
         """测试带消息的路由"""
@@ -149,7 +150,7 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        assert should_continue_router(state) is True
+        assert route_after_observe(state) == "continue"
 
     def test_router_with_iteration(self):
         """测试带迭代计数的路由"""
@@ -165,7 +166,7 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        assert should_continue_router(state) is True
+        assert route_after_observe(state) == "continue"
 
     def test_router_with_stop_reason_error(self):
         """测试停止原因为错误"""
@@ -181,7 +182,7 @@ class TestShouldContinueRouter:
             errors=["error"],
             retry_count=0,
         )
-        assert should_continue_router(state) is False
+        assert route_after_observe(state) == "error"
 
     def test_router_with_sub_agents(self):
         """测试带子代理的路由"""
@@ -197,7 +198,7 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        assert should_continue_router(state) is True
+        assert route_after_observe(state) == "continue"
 
     def test_router_with_errors(self):
         """测试带错误的路由"""
@@ -213,7 +214,7 @@ class TestShouldContinueRouter:
             errors=["Some error"],
             retry_count=0,
         )
-        assert should_continue_router(state) is True
+        assert route_after_observe(state) == "continue"
 
     def test_router_with_max_iterations(self):
         """测试达到最大迭代"""
@@ -229,7 +230,7 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        assert should_continue_router(state) is False
+        assert route_after_observe(state) == "complete"
 
     def test_router_state_immutability(self):
         """测试路由不修改状态"""
@@ -245,7 +246,7 @@ class TestShouldContinueRouter:
             errors=[],
             retry_count=0,
         )
-        _ = should_continue_router(state)
+        _ = route_after_observe(state)
         assert state["stop_reason"] == StopReason.CONTINUE
 
     def test_router_multiple_calls(self):
@@ -263,7 +264,7 @@ class TestShouldContinueRouter:
             retry_count=0,
         )
         for _ in range(10):
-            assert should_continue_router(state) is True
+            assert route_after_observe(state) == "continue"
 
 
 # ========== Think Node Tests (10个) ==========

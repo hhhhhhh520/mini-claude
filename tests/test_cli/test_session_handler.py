@@ -20,7 +20,6 @@ class TestSessionCommandHandler:
         assert "/load" in self.handler.commands
         assert "/resume" in self.handler.commands
         assert "/sessions" in self.handler.commands
-        assert "/interrupted" in self.handler.commands
         assert "/reset" in self.handler.commands
         assert "/thread" in self.handler.commands
 

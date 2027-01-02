@@ -13,7 +13,6 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.key_binding import KeyBindings
 
 from .display import display
-from .repl_utils import manage_message_history
 from ..utils.profile import UserProfileManager, UserProfile
 from ..utils.logger import get_logger
 
@@ -127,7 +126,6 @@ class REPLSession:
         self.summary: Optional[str] = None
         self._profile_manager: Optional[UserProfileManager] = None
         self._profile: Optional[UserProfile] = None
-        self._execution_state = None
         self._active_skill = None
         self._active_skill_args = ""
         # P4-1 /rewind：待分叉快照的 configurable（含 checkpoint_id），下轮用后即清
@@ -231,10 +229,10 @@ class REPLSession:
             logger.debug(f"Skills loading failed: {e}")
 
     def manage_history(self, messages: list, max_messages: int = 50) -> list:
-        """Manage message history based on token count."""
-        from mini_claude.config.settings import settings
-
-        return manage_message_history(messages, max_messages, settings.default_model)
+        """Keep a bounded in-memory copy of recent REPL display messages."""
+        if len(messages) <= max_messages:
+            return messages
+        return messages[-max_messages:]
 
     async def _check_previous_session(self) -> bool:
         """Check if there's a previous session checkpoint in SQLite."""

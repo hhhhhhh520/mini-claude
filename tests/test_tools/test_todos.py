@@ -138,18 +138,17 @@ class TestExecuteToolsTodosState:
 
         degr_manager = MagicMock()
         degr_manager.tool.should_skip.return_value = False
-        metrics_collector = MagicMock()
         new_messages = []
-        return await _execute_tools(tool_calls, degr_manager, metrics_collector, new_messages, None)
+        return await _execute_tools(tool_calls, degr_manager, new_messages)
 
     @pytest.mark.asyncio
     async def test_valid_todo_write_yields_state_extras(self):
         import json
 
         calls = [{"name": "todo_write", "args": json.dumps({"todos": VALID_TWO})}]
-        new_messages, early_return, step_success, state_extras = await self._run(calls)
+        new_messages, early_return, state_extras = await self._run(calls)
 
-        assert step_success is True
+        assert early_return is None
         assert state_extras.get("todos") == VALID_TWO
         assert any("todo" in (m.content or "").lower() for m in new_messages)
 
@@ -170,7 +169,7 @@ class TestExecuteToolsTodosState:
                 ),
             }
         ]
-        new_messages, _, _, state_extras = await self._run(calls)
+        new_messages, _, state_extras = await self._run(calls)
 
         assert "todos" not in state_extras
         joined = "\n".join(m.content for m in new_messages)
@@ -179,7 +178,7 @@ class TestExecuteToolsTodosState:
     @pytest.mark.asyncio
     async def test_unrelated_tool_yields_no_todos_key(self):
         calls = [{"name": "list_dir", "args": {}}]
-        _, _, _, state_extras = await self._run(calls)
+        _, _, state_extras = await self._run(calls)
 
         assert "todos" not in state_extras
 
@@ -189,7 +188,7 @@ class TestExecuteToolsTodosState:
         import json
 
         first = [{"name": "todo_write", "args": json.dumps({"todos": VALID_TWO})}]
-        _, _, _, extras1 = await self._run(first)
+        _, _, extras1 = await self._run(first)
 
         second = [
             {
@@ -197,7 +196,7 @@ class TestExecuteToolsTodosState:
                 "args": json.dumps({"todos": [{"content": "新任务", "status": "in_progress"}]}),
             }
         ]
-        _, _, _, extras2 = await self._run(second)
+        _, _, extras2 = await self._run(second)
 
         assert extras1["todos"] == VALID_TWO
         assert extras2["todos"] == [{"content": "新任务", "status": "in_progress"}]

@@ -607,36 +607,10 @@ _token_counter: Optional[TokenCounter] = None
 
 
 def get_token_counter(model: str = "deepseek-chat") -> TokenCounter:
-    """Get or create global token counter.
-
-    This function provides backward compatibility with existing code.
-    New code should prefer ApplicationContext.token_counter.
-
-    Args:
-        model: Model name for tokenization.
-
-    Returns:
-        Singleton TokenCounter instance.
-    """
+    """Get or create global token counter."""
     global _token_counter
     if _token_counter is None or _token_counter.model != model:
-        # Try to use ApplicationContext first
-        try:
-            from mini_claude.context import get_context
-
-            ctx = get_context()
-            if ctx._token_counter.is_initialized():
-                cached = ctx.token_counter
-                if cached.model == model:
-                    _token_counter = cached
-                else:
-                    _token_counter = TokenCounter(model=model)
-                    ctx.token_counter = _token_counter
-            else:
-                _token_counter = TokenCounter(model=model)
-                ctx.token_counter = _token_counter
-        except ImportError:
-            _token_counter = TokenCounter(model=model)
+        _token_counter = TokenCounter(model=model)
     return _token_counter
 
 
@@ -644,14 +618,6 @@ def reset_token_counter() -> None:
     """Reset the global token counter (for testing)."""
     global _token_counter
     _token_counter = None
-    # Also reset in context
-    try:
-        from mini_claude.context import get_context
-
-        ctx = get_context()
-        ctx._token_counter.reset()
-    except ImportError:
-        pass
 
 
 def count_tokens(text: str, model: str = "deepseek-chat") -> int:

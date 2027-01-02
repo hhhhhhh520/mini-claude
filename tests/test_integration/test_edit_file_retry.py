@@ -15,7 +15,6 @@ import tempfile
 from pathlib import Path
 
 from mini_claude.tools.file_ops import EditFileTool, ReadFileTool, WriteFileTool
-from mini_claude.agent.suggestion import SuggestionEngine, ErrorType
 from mini_claude.config.settings import settings as config_settings
 
 
@@ -256,86 +255,6 @@ class TestEditFileRetry:
         assert "Error" in result
         # Error message should not be excessively long
         assert len(result) < 1000, f"Error message should be truncated: {len(result)} chars"
-
-    # ========== Test 4: SuggestionEngine Recognizes Text Not Found ==========
-
-    def test_suggestion_for_text_not_found(self):
-        """Test SuggestionEngine recognizes text not found error."""
-        engine = SuggestionEngine()
-
-        # Test classification
-        error_type = engine._classify_error("Error: Text not found in file")
-        assert error_type == ErrorType.TEXT_NOT_FOUND, f"Expected TEXT_NOT_FOUND, got {error_type}"
-
-        # Test suggestion content
-        suggestion = engine.analyze_error("Error: Text not found in file")
-        actions_str = str(suggestion.actions).lower()
-        assert "read_file" in actions_str or "read" in actions_str, (
-            f"Suggestion should mention read_file: {suggestion.actions}"
-        )
-
-    def test_suggestion_for_old_text_not_found(self):
-        """Test SuggestionEngine recognizes old_text related errors."""
-        engine = SuggestionEngine()
-
-        error_type = engine._classify_error("old_text was not found in the file")
-        assert error_type == ErrorType.TEXT_NOT_FOUND, (
-            f"Expected TEXT_NOT_FOUND for old_text error, got {error_type}"
-        )
-
-    def test_suggestion_for_expected_text_not_found(self):
-        """Test SuggestionEngine recognizes expected text errors."""
-        engine = SuggestionEngine()
-
-        error_type = engine._classify_error("Expected text not found during edit operation")
-        assert error_type == ErrorType.TEXT_NOT_FOUND, f"Expected TEXT_NOT_FOUND, got {error_type}"
-
-    def test_suggestion_text_not_found_has_priority(self):
-        """Test that TEXT_NOT_FOUND suggestions have appropriate priority."""
-        engine = SuggestionEngine()
-
-        suggestions = engine.get_suggestions(ErrorType.TEXT_NOT_FOUND)
-
-        assert len(suggestions) > 0, "Should have suggestions for TEXT_NOT_FOUND"
-        # First suggestion should be high priority
-        from mini_claude.agent.suggestion import Priority
-
-        assert suggestions[0].priority == Priority.HIGH, (
-            "TEXT_NOT_FOUND should have HIGH priority suggestion"
-        )
-
-    def test_suggestion_engine_chinese_text_not_found(self):
-        """Test SuggestionEngine recognizes Chinese text not found errors."""
-        engine = SuggestionEngine(language="zh")
-
-        error_type = engine._classify_error("Error: 文本未找到")
-        assert error_type == ErrorType.TEXT_NOT_FOUND, (
-            f"Expected TEXT_NOT_FOUND for Chinese error, got {error_type}"
-        )
-
-        # Test Chinese suggestion content
-        suggestion = engine.analyze_error("Error: 文本未找到")
-        assert suggestion.title, "Should have a title"
-        actions_str = str(suggestion.actions)
-        # Chinese version should mention read_file or 读取
-        assert "read_file" in actions_str.lower() or "读取" in actions_str, (
-            f"Chinese suggestion should mention read_file: {suggestion.actions}"
-        )
-
-    def test_suggestion_engine_english_text_not_found(self):
-        """Test SuggestionEngine with explicit English language."""
-        engine = SuggestionEngine(language="en")
-
-        error_type = engine._classify_error("Text not found in file")
-        assert error_type == ErrorType.TEXT_NOT_FOUND
-
-        suggestions = engine.get_suggestions(ErrorType.TEXT_NOT_FOUND)
-        assert len(suggestions) > 0
-        # English suggestion should mention read_file tool
-        actions_str = str(suggestions[0].actions).lower()
-        assert "read_file" in actions_str, (
-            f"English suggestion should mention read_file: {suggestions[0].actions}"
-        )
 
 
 class TestEditFileRetryEdgeCases:

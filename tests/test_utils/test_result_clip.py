@@ -56,11 +56,6 @@ class TestClipToolResult:
                 record_failure=lambda *a, **k: None,
             )
         )
-        metrics = SimpleNamespace(record_tool_call=lambda *a, **k: None)
-        import contextlib
-
-        trace = lambda *a, **k: contextlib.nullcontext()  # noqa: E731
-
         from mini_claude.config.settings import settings
 
         monkeypatch.setattr(settings, "tool_result_max_chars", 100)
@@ -70,8 +65,6 @@ class TestClipToolResult:
             "gate_probe",
             {},
             degr,
-            metrics,
-            trace,
             messages,
             tool_call_id="call_1",
         )

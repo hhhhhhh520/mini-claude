@@ -289,8 +289,6 @@ async def execute_single_tool(
     tool_name: str,
     tool_args: Dict,
     degr_manager,
-    metrics_collector,
-    trace_tool_call,
     new_messages: List,
     tool_call_id: str = "",
     tasks: Optional[List[Dict]] = None,
@@ -302,22 +300,6 @@ async def execute_single_tool(
     tool_call_id 是 OpenAI 函数调用协议的硬性形状，user 文本回传会让
     Qwen 类网关从第二轮起丢失函数调用状态。``status`` 表示"本次调用是否
     出错"——确认挂起不是执行错误（observe 错误检测依赖此区分）。
-
-    Args:
-        tool_name: Name of the tool to execute
-        tool_args: Arguments for the tool
-        degr_manager: DegradationManager instance
-        metrics_collector: MetricsCollector instance
-        trace_tool_call: Trace function for tool calls
-        new_messages: List to append result messages to
-        tool_call_id: 对应 assistant.tool_calls 的 id（协议配对用）
-        tasks: 当前 state.tasks（Task v2 工具的变更基线；None 时视为空清单）
-        state_extras: 调用方（_execute_tools）的状态增量收集器——task 工具的
-            变更写进 ``state_extras["tasks"]``（全量替换语义，与 todo_write
-            的 todos 同通道），不影响返回值契约（不触发早退）
-
-    Returns:
-        Tuple of (updated_new_messages, state_update or None if should continue)
     """
     from ...tools import execute_tool
 
@@ -371,7 +353,6 @@ async def execute_single_tool(
                     status="error",
                 )
             )
-            metrics_collector.record_tool_call(tool_name, success=False)
             return new_messages, None
 
         if state_extras is not None and result_tasks is not baseline:
@@ -387,7 +368,6 @@ async def execute_single_tool(
                 status="success",
             )
         )
-        metrics_collector.record_tool_call(tool_name, success=True)
         return new_messages, None
 
     # Validate required parameters
@@ -472,7 +452,6 @@ async def execute_single_tool(
                     status="error",
                 )
             )
-            metrics_collector.record_tool_call(tool_name, success=False)
             return new_messages, None
 
         try:
@@ -487,10 +466,8 @@ async def execute_single_tool(
                             status="success",
                         )
                     )
-                    metrics_collector.record_tool_call(tool_name, success=True)
                     return new_messages, None
-                with trace_tool_call(tool_name, tool_args):
-                    retry_result = await execute_tool(tool_name, tool_args)
+                retry_result = await execute_tool(tool_name, tool_args)
             else:
                 if kind == "plan":
                     approve_confirmation_permanently(confirmation_key)
@@ -502,14 +479,11 @@ async def execute_single_tool(
                             status="success",
                         )
                     )
-                    metrics_collector.record_tool_call(tool_name, success=True)
                     return new_messages, None
                 with temporary_approval_scope(confirmation_key):
-                    with trace_tool_call(tool_name, tool_args):
-                        retry_result = await execute_tool(tool_name, tool_args)
+                    retry_result = await execute_tool(tool_name, tool_args)
 
             degr_manager.tool.record_success(tool_name)
-            metrics_collector.record_tool_call(tool_name, success=True)
             new_messages.append(
                 ToolMessage(
                     content=clip_tool_result(
@@ -527,7 +501,6 @@ async def execute_single_tool(
                 tool_name=tool_name,
                 error=str(retry_err),
             )
-            metrics_collector.record_tool_call(tool_name, success=False)
             new_messages.append(
                 ToolMessage(
                     content=f"Tool {tool_name} 确认后执行失败: {retry_err}",
@@ -539,9 +512,7 @@ async def execute_single_tool(
             return new_messages, None
 
     try:
-        # Trace tool execution
-        with trace_tool_call(tool_name, tool_args):
-            result = await execute_tool(tool_name, tool_args)
+        result = await execute_tool(tool_name, tool_args)
 
         logger.debug(
             "Tool result", tool_name=tool_name, result_preview=result[:200] if result else "None"
@@ -549,7 +520,6 @@ async def execute_single_tool(
 
         # Record tool success
         degr_manager.tool.record_success(tool_name)
-        metrics_collector.record_tool_call(tool_name, success=True)
 
         new_messages.append(
             ToolMessage(
@@ -686,10 +656,8 @@ async def execute_single_tool(
         }
 
     except (FileNotFoundError, PermissionError, OSError) as e:
-        # File system errors
         logger.debug("File system error", tool_name=tool_name, error=str(e))
         degr_manager.tool.record_failure(tool_name, f"File system error: {e}")
-        metrics_collector.record_tool_call(tool_name, success=False)
         new_messages.append(
             ToolMessage(
                 content=f"Tool {tool_name} 文件系统错误: {e}",
@@ -701,10 +669,8 @@ async def execute_single_tool(
         return new_messages, None
 
     except (ValueError, TypeError, KeyError) as e:
-        # Parameter errors
         logger.debug("Parameter error", tool_name=tool_name, error=str(e))
         degr_manager.tool.record_failure(tool_name, f"Parameter error: {e}")
-        metrics_collector.record_tool_call(tool_name, success=False)
         new_messages.append(
             ToolMessage(
                 content=f"Tool {tool_name} 参数错误: {e}",
@@ -716,10 +682,8 @@ async def execute_single_tool(
         return new_messages, None
 
     except asyncio.TimeoutError:
-        # Timeout errors
         logger.debug("Tool timeout", tool_name=tool_name)
         degr_manager.tool.record_failure(tool_name, "Timeout")
-        metrics_collector.record_tool_call(tool_name, success=False)
         new_messages.append(
             ToolMessage(
                 content=f"Tool {tool_name} 执行超时",
@@ -731,10 +695,8 @@ async def execute_single_tool(
         return new_messages, None
 
     except Exception as e:
-        # Other unknown errors
         logger.error("Unexpected tool error", exc_info=True, tool_name=tool_name, error=str(e))
         degr_manager.tool.record_failure(tool_name, f"Unexpected error: {type(e).__name__}")
-        metrics_collector.record_tool_call(tool_name, success=False)
         new_messages.append(
             ToolMessage(
                 content=f"Tool {tool_name} 执行失败，请检查参数或重试",

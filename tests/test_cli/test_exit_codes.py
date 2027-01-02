@@ -1,7 +1,6 @@
-"""`health` / `tool-deps` 的退出码必须反映失败（ISSUE-015 同类问题）。
+"""`health` 的退出码必须反映失败（ISSUE-015 同类问题）。
 
-约定沿用项目自己的 `health_handler`（`monitoring/health.py:472`）：
-`HEALTHY → 成功`，其余（含 `DEGRADED`）→ 失败。不另发明一套。
+约定：`HEALTHY → 成功`，其余（含 `DEGRADED`）→ 失败。
 """
 
 import time
@@ -52,14 +51,6 @@ def _invoke_health(report: HealthReport, *args: str):
         return CliRunner().invoke(main, ["health", *args])
 
 
-def _invoke_tool_deps(*args: str):
-    with (
-        patch("mini_claude.cli.main.init_logging"),
-        patch("mini_claude.cli.main.load_environment"),
-    ):
-        return CliRunner().invoke(main, ["tool-deps", *args])
-
-
 class TestHealthExitCode:
     """health 的退出码必须反映整体健康状态。"""
 
@@ -90,25 +81,6 @@ class TestHealthExitCode:
     def test_health_exits_zero_when_healthy(self):
         """守卫：健康时仍是 0，且不得出现 Error。"""
         result = _invoke_health(_report(HealthStatus.HEALTHY))
-
-        assert "Error" not in result.output, result.output
-        assert result.exit_code == 0, result.output
-
-
-class TestToolDepsExitCode:
-    """tool-deps 指定的工具不存在时，必须让调用方从退出码看出来。"""
-
-    def test_tool_deps_exits_nonzero_for_unknown_tool(self):
-        result = _invoke_tool_deps("__no_such_tool__")
-
-        assert result.exit_code != 0, (
-            f"tool-deps reported a missing tool but exited with code {result.exit_code}\n"
-            f"output: {result.output}"
-        )
-
-    def test_tool_deps_exits_zero_for_known_tool(self):
-        """守卫：正常查询仍是 0。"""
-        result = _invoke_tool_deps("read_file")
 
         assert "Error" not in result.output, result.output
         assert result.exit_code == 0, result.output

@@ -6,8 +6,6 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime
 from contextlib import contextmanager
 
-from ..agent.state import ExecutionState
-
 
 class SessionManager:
     """Manage session persistence with SQLite."""
@@ -187,154 +185,16 @@ class SessionManager:
 
         return deleted
 
-    # ========== Execution State Methods (断点续跑) ==========
-
-    def save_execution_state(
-        self,
-        session_id: str,
-        state: ExecutionState,
-    ) -> bool:
-        """Save execution state for a session.
-
-        Args:
-            session_id: Session identifier
-            state: ExecutionState to save
-
-        Returns:
-            True if saved successfully
-        """
-        state.update_timestamp()
-        state_json = json.dumps(state.to_dict(), ensure_ascii=False)
-
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            # Check if session exists
-            cursor.execute("SELECT id FROM sessions WHERE id = ?", (session_id,))
-            if cursor.fetchone():
-                cursor.execute(
-                    "UPDATE sessions SET execution_state = ?, updated_at = ? WHERE id = ?",
-                    (state_json, datetime.now().isoformat(), session_id),
-                )
-            else:
-                # Create a new session with execution state
-                now = datetime.now().isoformat()
-                cursor.execute(
-                    """INSERT INTO sessions
-                    (id, created_at, updated_at, messages, execution_state)
-                    VALUES (?, ?, ?, '[]', ?)""",
-                    (session_id, now, now, state_json),
-                )
-        return True
-
-    def load_execution_state(self, session_id: str) -> Optional[ExecutionState]:
-        """Load execution state for a session.
-
-        Args:
-            session_id: Session identifier
-
-        Returns:
-            ExecutionState if found and valid, None otherwise
-        """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT execution_state FROM sessions WHERE id = ?", (session_id,))
-            row = cursor.fetchone()
-
-        if row and row[0]:
-            try:
-                data = json.loads(row[0])
-                state = ExecutionState.from_dict(data)
-                if state.is_valid():
-                    return state
-            except (json.JSONDecodeError, KeyError, TypeError):
-                pass
-        return None
-
-    def clear_execution_state(self, session_id: str) -> bool:
-        """Clear execution state for a session.
-
-        Args:
-            session_id: Session identifier
-
-        Returns:
-            True if cleared successfully
-        """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                "UPDATE sessions SET execution_state = NULL, updated_at = ? WHERE id = ?",
-                (datetime.now().isoformat(), session_id),
-            )
-        return True
-
-    def list_interrupted_sessions(self) -> List[Dict[str, Any]]:
-        """List sessions with valid execution state (interrupted sessions).
-
-        Returns:
-            List of interrupted sessions with their execution state summary
-        """
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id, created_at, updated_at, execution_state
-                FROM sessions
-                WHERE execution_state IS NOT NULL AND execution_state != ''
-                ORDER BY updated_at DESC
-            """)
-            rows = cursor.fetchall()
-
-        interrupted = []
-        for row in rows:
-            try:
-                state_data = json.loads(row[3])
-                state = ExecutionState.from_dict(state_data)
-                if state.is_valid():
-                    interrupted.append(
-                        {
-                            "id": row[0],
-                            "created_at": row[1],
-                            "updated_at": row[2],
-                            "current_node": state.current_node,
-                            "iteration_count": state.iteration_count,
-                            "has_error": bool(state.last_error),
-                        }
-                    )
-            except (json.JSONDecodeError, KeyError, TypeError):
-                continue
-
-        return interrupted
-
 
 # Global session manager
 _session_manager: Optional[SessionManager] = None
 
 
 def get_session_manager(db_path: str = "sessions.db") -> SessionManager:
-    """Get or create the global session manager.
-
-    This function provides backward compatibility with existing code.
-    New code should prefer ApplicationContext.session_manager.
-
-    Args:
-        db_path: Path to the session database file.
-
-    Returns:
-        Singleton SessionManager instance.
-    """
+    """Get or create the global session manager."""
     global _session_manager
     if _session_manager is None:
-        # Try to use ApplicationContext first
-        try:
-            from mini_claude.context import get_context
-
-            ctx = get_context()
-            if ctx._session_manager.is_initialized():
-                _session_manager = ctx.session_manager
-            else:
-                _session_manager = SessionManager(db_path)
-                ctx.session_manager = _session_manager
-        except ImportError:
-            _session_manager = SessionManager(db_path)
+        _session_manager = SessionManager(db_path)
     return _session_manager
 
 
@@ -342,11 +202,3 @@ def reset_session_manager() -> None:
     """Reset the global session manager (for testing)."""
     global _session_manager
     _session_manager = None
-    # Also reset in context
-    try:
-        from mini_claude.context import get_context
-
-        ctx = get_context()
-        ctx._session_manager.reset()
-    except ImportError:
-        pass

@@ -28,8 +28,7 @@ def _stub_deps():
     degr = MagicMock()
     degr.tool.should_skip.return_value = False
     degr.tool.get_replacement.return_value = None
-    metrics = MagicMock()
-    return degr, metrics
+    return degr
 
 
 class TestConvertMessageWireFormat:
@@ -80,14 +79,12 @@ class TestExecuteSingleToolProtocol:
 
     @pytest.mark.asyncio
     async def test_success_returns_tool_message_with_call_id(self):
-        degr, metrics = _stub_deps()
+        degr = _stub_deps()
         with patch("mini_claude.tools.execute_tool", AsyncMock(return_value="文件内容")):
             msgs, state_update = await execute_single_tool(
                 "read_file",
                 {"path": "a.txt"},
                 degr,
-                metrics,
-                lambda name, args: MagicMock(),
                 [],
                 tool_call_id="call_9",
             )
@@ -101,7 +98,7 @@ class TestExecuteSingleToolProtocol:
 
     @pytest.mark.asyncio
     async def test_error_returns_tool_message_status_error(self):
-        degr, metrics = _stub_deps()
+        degr = _stub_deps()
         with patch(
             "mini_claude.tools.execute_tool",
             AsyncMock(side_effect=ValueError("bad param")),
@@ -110,8 +107,6 @@ class TestExecuteSingleToolProtocol:
                 "read_file",
                 {"path": "a.txt"},
                 degr,
-                metrics,
-                lambda name, args: MagicMock(),
                 [],
                 tool_call_id="call_9",
             )
@@ -122,15 +117,13 @@ class TestExecuteSingleToolProtocol:
 
     @pytest.mark.asyncio
     async def test_degradation_skip_returns_tool_message(self):
-        degr, metrics = _stub_deps()
+        degr = _stub_deps()
         degr.tool.should_skip.return_value = True
         degr.tool.get_replacement.return_value = None
         msgs, _ = await execute_single_tool(
             "run_command",
             {"command": "ls"},
             degr,
-            metrics,
-            lambda name, args: MagicMock(),
             [],
             tool_call_id="call_7",
         )
@@ -142,15 +135,13 @@ class TestExecuteSingleToolProtocol:
     @pytest.mark.asyncio
     async def test_confirmation_pending_is_tool_message_not_error(self):
         """确认挂起走 ToolMessage，且不得被标成 error（observe 错误检测依赖此区分）"""
-        degr, metrics = _stub_deps()
+        degr = _stub_deps()
         exc = PathConfirmationRequired(path="/etc/hosts", reason="受保护路径")
         with patch("mini_claude.tools.execute_tool", AsyncMock(side_effect=exc)):
             msgs, state_update = await execute_single_tool(
                 "write_file",
                 {"path": "/etc/hosts", "content": "x"},
                 degr,
-                metrics,
-                lambda name, args: MagicMock(),
                 [],
                 tool_call_id="call_5",
             )

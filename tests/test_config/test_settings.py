@@ -3,64 +3,7 @@
 import pytest
 from pathlib import Path
 
-from mini_claude.config.settings import Settings, VectorDBType
-
-
-class TestVectorDBSettings:
-    """Tests for vector database configuration."""
-
-    def test_default_vector_db_type(self):
-        """Test default vector_db_type is chroma."""
-        settings = Settings()
-        assert settings.vector_db_type == "chroma"
-
-    def test_default_vector_db_path_expanded(self):
-        """Test vector_db_path expands ~ to home directory."""
-        settings = Settings()
-        expected = str(Path("~/.mini_claude/vectors").expanduser())
-        assert settings.vector_db_path == expected
-        assert "~" not in settings.vector_db_path  # Should be expanded
-
-    def test_default_embedding_model(self):
-        """Test default embedding model."""
-        settings = Settings()
-        assert settings.embedding_model == "sentence-transformers/all-MiniLM-L6-v2"
-
-    def test_default_semantic_search_enabled(self):
-        """Test semantic search is enabled by default."""
-        settings = Settings()
-        assert settings.enable_semantic_search is True
-
-    def test_valid_vector_db_type_chroma(self):
-        """Test chroma is a valid vector_db_type."""
-        settings = Settings(vector_db_type="chroma")
-        assert settings.vector_db_type == "chroma"
-
-    def test_valid_vector_db_type_faiss(self):
-        """Test faiss is a valid vector_db_type."""
-        settings = Settings(vector_db_type="faiss")
-        assert settings.vector_db_type == "faiss"
-
-    def test_vector_db_type_case_insensitive(self):
-        """Test vector_db_type validation is case insensitive."""
-        settings = Settings(vector_db_type="CHROMA")
-        assert settings.vector_db_type == "chroma"
-
-        settings2 = Settings(vector_db_type="Faiss")
-        assert settings2.vector_db_type == "faiss"
-
-    def test_invalid_vector_db_type_raises_error(self):
-        """Test invalid vector_db_type raises ValueError."""
-        with pytest.raises(ValueError) as exc_info:
-            Settings(vector_db_type="invalid_db")
-        assert "vector_db_type must be one of" in str(exc_info.value)
-
-    def test_custom_vector_db_path(self):
-        """Test custom vector_db_path."""
-        custom_path = "/custom/path/to/vectors"
-        settings = Settings(vector_db_path=custom_path)
-        # Path normalizes separators based on OS
-        assert settings.vector_db_path == str(Path(custom_path))
+from mini_claude.config.settings import Settings
 
 
 class TestUserProfileSettings:
@@ -134,10 +77,10 @@ class TestSettingsBackwardCompatibility:
 
     def test_new_settings_dont_affect_existing(self):
         """Test new settings don't break existing functionality."""
-        settings = Settings(default_model="gpt-4", max_iterations=20, vector_db_type="faiss")
+        settings = Settings(default_model="gpt-4", max_iterations=20, profile_save_interval=120)
         assert settings.default_model == "gpt-4"
         assert settings.max_iterations == 20
-        assert settings.vector_db_type == "faiss"
+        assert settings.profile_save_interval == 120
 
 
 class TestGatewayProviderRouting:
@@ -177,27 +120,8 @@ class TestGatewayProviderRouting:
         assert settings.get_model_provider() == ModelProvider.DEEPSEEK
 
 
-class TestVectorDBTypeEnum:
-    """Tests for VectorDBType enum."""
-
-    def test_enum_values(self):
-        """Test VectorDBType enum has correct values."""
-        assert VectorDBType.CHROMA.value == "chroma"
-        assert VectorDBType.FAISS.value == "faiss"
-
-    def test_enum_count(self):
-        """Test VectorDBType has exactly 2 values."""
-        assert len(VectorDBType) == 2
-
-
 class TestPathExpansion:
     """Tests for path expansion functionality."""
-
-    def test_home_directory_expansion_vector_db(self):
-        """Test home directory expansion for vector_db_path."""
-        settings = Settings(vector_db_path="~/custom/vectors")
-        assert settings.vector_db_path.startswith(str(Path.home()))
-        assert "~" not in settings.vector_db_path
 
     def test_home_directory_expansion_user_profile(self):
         """Test home directory expansion for user_profile_path."""
@@ -207,15 +131,12 @@ class TestPathExpansion:
 
     def test_absolute_path_unchanged(self):
         """Test absolute paths remain unchanged (except separator normalization)."""
-        abs_path = "/absolute/path/to/vectors"
-        settings = Settings(vector_db_path=abs_path)
-        # Path normalizes separators based on OS, but content remains
-        assert settings.vector_db_path == str(Path(abs_path))
+        abs_path = "/absolute/path/to/profile.json"
+        settings = Settings(user_profile_path=abs_path)
+        assert settings.user_profile_path == str(Path(abs_path))
 
     def test_relative_path_unchanged(self):
         """Test relative paths remain unchanged (not expanded, separator normalized)."""
-        rel_path = "relative/path/to/vectors"
-        settings = Settings(vector_db_path=rel_path)
-        # Relative paths should remain as-is (validator only expands ~)
-        # Path normalizes separators based on OS
-        assert settings.vector_db_path == str(Path(rel_path))
+        rel_path = "relative/path/to/profile.json"
+        settings = Settings(user_profile_path=rel_path)
+        assert settings.user_profile_path == str(Path(rel_path))
